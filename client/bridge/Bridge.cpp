@@ -13,11 +13,13 @@
 #include "StdInc.h"
 #include "Bridge.h"
 
+#include "BridgeAI.h"
 #include "BridgeSnapshot.h"
 
 #include "../Client.h"
 #include "../GameInstance.h"
 
+#include "../../lib/CConfigHandler.h"
 #include "../../lib/CCreatureHandler.h"
 #include "../../lib/CSkillHandler.h"
 #include "../../lib/CThreadHelper.h"
@@ -39,7 +41,7 @@ namespace bridge
 {
 namespace
 {
-constexpr int PROTOCOL_VERSION = 2;
+constexpr int PROTOCOL_VERSION = 3;
 constexpr std::size_t MAX_REQUEST_BYTES = 1 << 20;
 constexpr std::size_t MAX_QUEUED_LINES = 4096;
 /// On stop, how often and how many times to check that queued lines went out.
@@ -55,10 +57,18 @@ struct Game
 	std::shared_ptr<CGameState> state;
 	/// Colours a person plays in this client.
 	std::set<PlayerColor> humans;
-	/// Colours a connection may attach to: the human ones, or every colour
-	/// this client plays when no person plays here. A coach never sees an
-	/// opponent's view.
+	/// Colours a connection may attach to: the human ones (or every colour
+	/// this client plays when no person plays here), and the bridge AI's.
+	/// A coach never sees an opponent's view.
 	std::set<PlayerColor> watched;
+	/// The colours the bridge AI plays.
+	std::map<PlayerColor, std::shared_ptr<BridgeAI>> ais;
+};
+
+/// The methods that act for a bridge colour. They run on its worker thread and reply when done.
+const std::set<std::string> ACTIONS = {
+	"answer", "move_hero", "end_turn", "build", "recruit", "recruit_hero",
+	"move_stack", "upgrade", "swap_garrison", "dismiss_hero", "trade",
 };
 
 std::mutex gameMutex;
@@ -186,6 +196,11 @@ std::optional<PlayerColor> parseColor(const std::string & name)
 	return std::nullopt;
 }
 
+class Session;
+
+/// Send message to session on the port's thread, if both are still open. Any thread.
+void deliver(const std::weak_ptr<Session> & session, JsonNode message);
+
 /// One connection. Lives on the port's thread only.
 class Session : public std::enable_shared_from_this<Session>
 {
@@ -268,7 +283,10 @@ private:
 		while(!line.empty() && (line.back() == '\n' || line.back() == '\r'))
 			line.pop_back();
 		if(!line.empty())
-			send(handle(line));
+		{
+			if(auto reply = handle(line))
+				send(*reply);
+		}
 		readNext();
 	}
 
@@ -286,7 +304,8 @@ private:
 		});
 	}
 
-	JsonNode handle(const std::string & line)
+	/// The reply, or nothing when an action will reply once it is over.
+	std::optional<JsonNode> handle(const std::string & line)
 	{
 		JsonNode request;
 		try
@@ -306,11 +325,17 @@ private:
 			return errorReply(JsonNode(), {"bad_request", "a request is an object with a string \"method\""});
 
 		const JsonNode & id = constRequest["id"];
+		const std::string & method = constRequest["method"].String();
 		try
 		{
+			if(ACTIONS.count(method))
+			{
+				act(id, method, constRequest["params"]);
+				return std::nullopt;
+			}
 			JsonNode reply;
 			reply["id"] = id;
-			reply["result"] = dispatch(constRequest["method"].String(), constRequest["params"]);
+			reply["result"] = dispatch(method, constRequest["params"]);
 			return reply;
 		}
 		catch(const RequestError & error)
@@ -335,7 +360,43 @@ private:
 			return withView([&params](const CCallback & cb) { return mapArea(cb, params); });
 		if(method == "reach")
 			return withView([&params](const CCallback & cb) { return reach(cb, params); });
+		if(method == "queries")
+		{
+			JsonNode result;
+			result["queries"] = bridgeAI()->openQuestions();
+			return result;
+		}
 		throw RequestError{"unknown_method", "unknown method: " + method};
+	}
+
+	/// Queue an action with the attached colour's bridge AI, which replies when it is over.
+	void act(const JsonNode & id, const std::string & method, const JsonNode & params)
+	{
+		bridgeAI()->submit(method, params, [session = weak_from_this(), id](const JsonNode & result, const std::optional<RequestError> & error)
+		{
+			if(error)
+			{
+				deliver(session, errorReply(id, *error));
+				return;
+			}
+			JsonNode reply;
+			reply["id"] = id;
+			reply["result"] = result;
+			deliver(session, std::move(reply));
+		});
+	}
+
+	std::shared_ptr<BridgeAI> bridgeAI()
+	{
+		if(!color)
+			throw RequestError{"not_attached", "call attach first"};
+		std::scoped_lock lock(gameMutex);
+		if(!game.state)
+			throw RequestError{"no_game", "no game is in progress"};
+		auto found = game.ais.find(*color);
+		if(found == game.ais.end())
+			throw RequestError{"not_bridge", color->toString() + " is not played by the bridge AI (vcmiclient --bridge-ai " + color->toString() + ")"};
+		return found->second;
 	}
 
 	JsonNode hello()
@@ -358,6 +419,7 @@ private:
 			JsonNode player;
 			player["color"].String() = playerColor.toString();
 			player["human"].Bool() = game.humans.count(playerColor) > 0;
+			player["bridge"].Bool() = game.ais.count(playerColor) > 0;
 			player["watchable"].Bool() = game.watched.count(playerColor) > 0;
 			players.push_back(player);
 		}
@@ -452,6 +514,12 @@ public:
 		thread.join();
 	}
 
+	/// Run task on the port's thread. Any thread.
+	void post(std::function<void()> task)
+	{
+		boost::asio::post(io, std::move(task));
+	}
+
 	/// Send to the sessions attached to color, or to all of them. Any thread.
 	void broadcast(JsonNode message, std::optional<PlayerColor> color)
 	{
@@ -544,6 +612,18 @@ void broadcast(JsonNode message, std::optional<PlayerColor> color)
 	if(server)
 		server->broadcast(std::move(message), color);
 }
+
+void deliver(const std::weak_ptr<Session> & session, JsonNode message)
+{
+	std::scoped_lock lock(serverMutex);
+	if(!server)
+		return;
+	server->post([session, message = std::move(message)]()
+	{
+		if(auto open = session.lock())
+			open->send(message);
+	});
+}
 }
 
 uint16_t start(uint16_t port)
@@ -594,9 +674,24 @@ bool enabled()
 	return server != nullptr;
 }
 
+bool playsColor(const PlayerColor & color)
+{
+	if(!settings["session"]["bridge"]["ai"][color.toString()].Bool())
+		return false;
+	if(enabled())
+		return true;
+	logGlobal->error("Bridge: %s was given to the bridge AI, but the bridge port is not open; VCMI's AI plays it", color.toString());
+	return false;
+}
+
+void send(JsonNode message, const PlayerColor & color)
+{
+	broadcast(std::move(message), color);
+}
+
 void gameStarted(CClient & client)
 {
-	Game started{&client, client.gameStatePtr(), {}, {}};
+	Game started{&client, client.gameStatePtr(), {}, {}, {}};
 	std::set<PlayerColor> local;
 	for(const auto & [color, playerInterface] : client.playerint)
 	{
@@ -605,8 +700,12 @@ void gameStarted(CClient & client)
 		local.insert(color);
 		if(playerInterface->human)
 			started.humans.insert(color);
+		if(auto ai = std::dynamic_pointer_cast<BridgeAI>(playerInterface))
+			started.ais[color] = ai;
 	}
 	started.watched = started.humans.empty() ? local : started.humans;
+	for(const auto & [color, ai] : started.ais)
+		started.watched.insert(color);
 	{
 		std::scoped_lock lock(gameMutex);
 		game = std::move(started);
@@ -653,19 +752,6 @@ std::string heroName(const CGHeroInstance & hero)
 	return GAME->translator().translate(hero.getNameTextID());
 }
 
-std::string primarySkillName(const PrimarySkill & skill)
-{
-	if(skill == PrimarySkill::ATTACK)
-		return "attack";
-	if(skill == PrimarySkill::DEFENSE)
-		return "defense";
-	if(skill == PrimarySkill::SPELL_POWER)
-		return "spell_power";
-	if(skill == PrimarySkill::KNOWLEDGE)
-		return "knowledge";
-	return "other";
-}
-
 /// Send to the connections watching either side of a battle.
 void sendToSides(const JsonNode & message, const BattleInfo & battle, const std::set<PlayerColor> & watched)
 {
@@ -698,6 +784,28 @@ void turnStarted(CClient & client, const PlayerColor & color)
 	message["color"].String() = color.toString();
 	message["snapshot"] = snapshot(cb);
 	broadcast(std::move(message), color);
+}
+
+void turnEnded(CClient & client, const PlayerColor & color)
+{
+	auto watched = liveWatched(client);
+	if(!watched || !watched->count(color))
+		return;
+	JsonNode message = event("turn_ended");
+	message["color"].String() = color.toString();
+	broadcast(std::move(message), color);
+}
+
+void serverMessage(const std::string & text)
+{
+	std::vector<std::shared_ptr<BridgeAI>> ais;
+	{
+		std::scoped_lock lock(gameMutex);
+		for(const auto & [color, ai] : game.ais)
+			ais.push_back(ai);
+	}
+	for(const auto & ai : ais)
+		ai->serverMessage(text);
 }
 
 void heroMoved(CClient & client, const TryMoveHero & pack)

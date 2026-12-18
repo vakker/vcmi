@@ -22,6 +22,7 @@
 #include "gui/WindowHandler.h"
 #include "mapView/mapHandler.h"
 #include "bridge/Bridge.h"
+#include "bridge/BridgeAI.h"
 
 #include "../lib/CConfigHandler.h"
 #include "../lib/GameLibrary.h"
@@ -233,7 +234,12 @@ void CClient::initPlayerInterfaces()
 		if(!vstd::contains(playerint, color))
 		{
 			logNetwork->info("Preparing interface for player %s", color.toString());
-			if(playerInfo.second.isControlledByAI() || settings["session"]["onlyai"].Bool())
+			if(bridge::playsColor(color))
+			{
+				logNetwork->info("Player %s will be lead by the bridge AI", color.toString());
+				installNewPlayerInterface(std::make_shared<bridge::BridgeAI>(*this), color);
+			}
+			else if(playerInfo.second.isControlledByAI() || settings["session"]["onlyai"].Bool())
 			{
 				bool alliedToHuman = false;
 				for(const auto & allyInfo : gameState().getStartInfo()->playerInfos)

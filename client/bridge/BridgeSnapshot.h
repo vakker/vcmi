@@ -14,8 +14,10 @@
 #include "../../lib/callback/CCallback.h"
 #include "../../lib/json/JsonNode.h"
 
+class CBuilding;
 class CCreatureSet;
 class CGObjectInstance;
+class CGTownInstance;
 
 namespace bridge
 {
@@ -31,8 +33,14 @@ JsonNode position(const int3 & pos);
 /// "red", "blue", ... or "neutral".
 std::string colorName(const PlayerColor & color);
 
+/// "attack", "defense", "spell_power" or "knowledge".
+std::string primarySkillName(const PrimarySkill & skill);
+
 /// The stacks of an army: slot, creature key, name and count.
 JsonNode army(const CCreatureSet & creatures);
+
+/// True for a building a player may order: a normal one, or the Grail while a hero carrying it visits the town.
+bool canOrder(const CGTownInstance & town, const CBuilding & building);
 
 /// The calendar: day counts from 1, plus week, month and day of the week.
 JsonNode date(const CCallback & cb);

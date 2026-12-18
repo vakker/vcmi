@@ -999,6 +999,7 @@ void ApplyClientNetPackVisitor::visitSystemMessage(SystemMessage & pack)
 {
 	// usually used to receive error messages from server
 	logNetwork->error("System message: %s", pack.text.toString(&GAME->translator()));
+	bridge::serverMessage(pack.text.toString(&GAME->translator()));
 
 	GAME->server().getGameChat().onNewSystemMessageReceived(pack.text.toString(&GAME->translator()));
 }
@@ -1022,6 +1023,7 @@ void ApplyClientNetPackVisitor::visitPlayerEndsTurn(PlayerEndsTurn & pack)
 	logNetwork->debug("Server ends turn of %s", pack.player.toString());
 
 	callAllInterfaces(cl, &IGameEventsReceiver::playerEndsTurn, pack.player);
+	bridge::turnEnded(cl, pack.player);
 
 	if(!settings["session"]["aiSolo"].Bool() || !GAME->interface() || GAME->interface()->playerID != pack.player)
 		return;

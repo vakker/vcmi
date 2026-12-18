@@ -12,6 +12,7 @@
 #pragma once
 
 #include "../../lib/constants/EntityIdentifiers.h"
+#include "../../lib/json/JsonNode.h"
 
 class CClient;
 struct BattleResult;
@@ -34,6 +35,12 @@ void stop();
 /// True while the port is open.
 bool enabled();
 
+/// True when the command line gave this colour to the bridge AI and the port is open.
+bool playsColor(const PlayerColor & color);
+
+/// Send an event to the connections attached to color. Any thread.
+void send(JsonNode message, const PlayerColor & color);
+
 /// The client calls this once its player interfaces exist.
 void gameStarted(CClient & client);
 
@@ -45,6 +52,12 @@ void gameEnded();
 
 /// A player's turn starts (after the packet is applied).
 void turnStarted(CClient & client, const PlayerColor & color);
+
+/// A player's turn ends (after the packet is applied).
+void turnEnded(CClient & client, const PlayerColor & color);
+
+/// A message from the server, usually a complaint about a request.
+void serverMessage(const std::string & text);
 
 /// A hero stepped (after the packet is applied).
 void heroMoved(CClient & client, const TryMoveHero & pack);

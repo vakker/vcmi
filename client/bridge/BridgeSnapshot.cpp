@@ -65,6 +65,17 @@ JsonNode resources(const ResourceSet & amounts)
 	return node;
 }
 
+/// A price: only the resources it takes.
+JsonNode cost(const ResourceSet & amounts)
+{
+	JsonNode node;
+	node.Struct();
+	for(const auto & [resource, amount] : amounts)
+		if(amount != 0)
+			node[GameResID::encode(resource.getNum())].Integer() = amount;
+	return node;
+}
+
 JsonNode primarySkills(const CGHeroInstance & hero)
 {
 	JsonNode node;
@@ -180,7 +191,7 @@ JsonNode hero(const CGHeroInstance & hero)
 	return node;
 }
 
-JsonNode town(const CGTownInstance & town)
+JsonNode town(const CCallback & cb, const CGTownInstance & town)
 {
 	JsonNode node;
 	node["id"].Integer() = town.id.getNum();
@@ -205,6 +216,23 @@ JsonNode town(const CGTownInstance & town)
 		buildings.push_back(entry);
 	}
 
+	const ResourceSet stock = cb.getResourceAmount();
+	JsonVector & canBuild = node["can_build"].Vector();
+	for(const auto & [id, building] : town.getTown()->buildings)
+	{
+		if(town.hasBuilt(id) || !canOrder(town, *building))
+			continue;
+		const EBuildingState state = cb.canBuildStructure(&town, id);
+		if(state != EBuildingState::ALLOWED && state != EBuildingState::NO_RESOURCES)
+			continue;
+		JsonNode entry;
+		entry["building"].String() = building->getJsonKey();
+		entry["name"].String() = building->getNameTranslated();
+		entry["cost"] = cost(building->resources);
+		entry["affordable"].Bool() = stock.canAfford(building->resources);
+		canBuild.push_back(entry);
+	}
+
 	JsonVector & recruits = node["recruits"].Vector();
 	for(std::size_t level = 0; level < town.creatures.size(); ++level)
 	{
@@ -218,6 +246,7 @@ JsonNode town(const CGTownInstance & town)
 		entry["creature"].String() = creature->getJsonKey();
 		entry["name"].String() = creature->getNamePluralTranslated();
 		entry["available"].Integer() = available;
+		entry["cost"] = cost(creature->getFullRecruitCost());
 		recruits.push_back(entry);
 	}
 
@@ -261,6 +290,27 @@ JsonNode position(const int3 & pos)
 std::string colorName(const PlayerColor & color)
 {
 	return color.isValidPlayer() ? color.toString() : "neutral";
+}
+
+std::string primarySkillName(const PrimarySkill & skill)
+{
+	if(skill == PrimarySkill::ATTACK)
+		return "attack";
+	if(skill == PrimarySkill::DEFENSE)
+		return "defense";
+	if(skill == PrimarySkill::SPELL_POWER)
+		return "spell_power";
+	if(skill == PrimarySkill::KNOWLEDGE)
+		return "knowledge";
+	return "other";
+}
+
+bool canOrder(const CGTownInstance & town, const CBuilding & building)
+{
+	if(building.mode == CBuilding::BUILD_NORMAL)
+		return true;
+	const CGHeroInstance * visitor = town.getVisitingHero();
+	return building.mode == CBuilding::BUILD_GRAIL && visitor && visitor->hasArt(ArtifactID::GRAIL);
 }
 
 JsonNode army(const CCreatureSet & creatures)
@@ -331,6 +381,7 @@ JsonNode snapshot(const CCallback & cb)
 	JsonNode node;
 	node["color"].String() = color.toString();
 	node["date"] = date(cb);
+	node["making_turn"].Bool() = cb.isPlayerMakingTurn(color);
 	node["resources"] = resources(cb.getResourceAmount());
 
 	ResourceSet income;
@@ -350,8 +401,30 @@ JsonNode snapshot(const CCallback & cb)
 		heroes.push_back(hero(*each));
 
 	JsonVector & towns = node["towns"].Vector();
+	const CGTownInstance * withTavern = nullptr;
 	for(const CGTownInstance * each : cb.getTownsInfo())
-		towns.push_back(town(*each));
+	{
+		towns.push_back(town(cb, *each));
+		if(!withTavern && each->hasBuilt(BuildingID::TAVERN))
+			withTavern = each;
+	}
+
+	// The heroes for hire are the player's, the same in every tavern.
+	JsonVector & tavern = node["tavern"].Vector();
+	if(withTavern)
+	{
+		for(const CGHeroInstance * each : cb.getAvailableHeroes(withTavern))
+		{
+			JsonNode entry;
+			entry["id"].Integer() = each->id.getNum();
+			entry["name"].String() = translated(each->getNameTextID());
+			entry["hero"].String() = each->getHeroTypeID().toHeroType()->getJsonKey();
+			entry["class"].String() = each->getHeroClass()->getJsonKey();
+			entry["level"].Integer() = each->level;
+			entry["army"] = army(*each);
+			tavern.push_back(entry);
+		}
+	}
 
 	return node;
 }

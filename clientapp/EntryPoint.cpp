@@ -172,7 +172,8 @@ int main(int argc, char * argv[])
 		("donotstartserver,d","do not attempt to start server and just connect to it instead server")
 		("serverport", po::value<si64>(), "override port specified in config file")
 		("savefrequency", po::value<si64>(), "limit auto save creation to each N days")
-		("bridge-port", po::value<si64>(), "open the onemoreturn JSON bridge on 127.0.0.1 at this port (0 picks one); also OMT_BRIDGE_PORT");
+		("bridge-port", po::value<si64>(), "open the onemoreturn JSON bridge on 127.0.0.1 at this port (0 picks one); also OMT_BRIDGE_PORT")
+		("bridge-ai", po::value<std::string>(), "give these colours (such as blue,tan) to the bridge AI, played over the bridge port; also OMT_BRIDGE_AI");
 
 	if(argc > 1)
 	{
@@ -348,6 +349,27 @@ int main(int argc, char * argv[])
 				logGlobal->error("Bridge: port %d is out of range", *bridgePort);
 			else if(bridgePort)
 				bridge::start(static_cast<uint16_t>(*bridgePort));
+
+			std::string bridgeColors;
+			if(vm.count("bridge-ai"))
+				bridgeColors = vm["bridge-ai"].as<std::string>();
+			else if(const char * fromEnv = std::getenv("OMT_BRIDGE_AI"))
+				bridgeColors = fromEnv;
+			std::vector<std::string> names;
+			boost::split(names, bridgeColors, boost::is_any_of(", "), boost::token_compress_on);
+			for(const std::string & name : names)
+			{
+				if(name.empty())
+					continue;
+				const bool known = std::any_of(PlayerColor::ALL_PLAYERS().begin(), PlayerColor::ALL_PLAYERS().end(), [&name](const PlayerColor & color)
+				{
+					return color.toString() == name;
+				});
+				if(known)
+					session["bridge"]["ai"][name].Bool() = true;
+				else
+					logGlobal->error("Bridge: no player colour %s in --bridge-ai", name);
+			}
 		}
 
 #ifndef VCMI_NO_THREADED_LOAD
