@@ -187,6 +187,9 @@ set(vcmiclientcommon_SRCS
 
 	filters/FSR/fsr_rcas.cpp
 
+	bridge/Bridge.cpp
+	bridge/BridgeSnapshot.cpp
+
 	ArtifactsUIController.cpp
 	ClientLibraries.cpp
 	GameEngine.cpp
@@ -418,6 +421,9 @@ set(vcmiclientcommon_HEADERS
 	filters/xBRZ/xbrz_tools.h
 
 	filters/FSR/fsr_rcas.h
+
+	bridge/Bridge.h
+	bridge/BridgeSnapshot.h
 
 	ArtifactsUIController.h
 	CMT.h
