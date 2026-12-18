@@ -124,7 +124,7 @@ struct ClientSession
 /// Class which handles client - server logic
 class CClient : public Environment, public IClient, public ClientSession
 {
-	int requestCounter = 1;
+	std::atomic<int> requestCounter = 1;
 
 public:
 	std::unique_ptr<BattleAction> currentBattleAction;
