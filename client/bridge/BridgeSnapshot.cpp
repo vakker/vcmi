@@ -53,12 +53,6 @@ std::string translated(const MetaString & text)
 	return text.toString(&GAME->translator());
 }
 
-std::string lowerCase(std::string text)
-{
-	boost::algorithm::to_lower(text);
-	return text;
-}
-
 JsonNode resources(const ResourceSet & amounts)
 {
 	JsonNode node;
@@ -79,6 +73,36 @@ JsonNode primarySkills(const CGHeroInstance & hero)
 	node["spell_power"].Integer() = hero.getPrimSkillLevel(PrimarySkill::SPELL_POWER);
 	node["knowledge"].Integer() = hero.getPrimSkillLevel(PrimarySkill::KNOWLEDGE);
 	return node;
+}
+
+/// The hero slot's name. Not ArtifactPosition::encode: on develop it reads a
+/// list kept in a different order (spell book first), so it names slot 0 (head)
+/// "SPELLBOOK".
+std::string slotName(const ArtifactPosition & slot)
+{
+	static const std::map<ArtifactPosition, std::string> names = {
+		{ArtifactPosition::HEAD, "head"},
+		{ArtifactPosition::SHOULDERS, "shoulders"},
+		{ArtifactPosition::NECK, "neck"},
+		{ArtifactPosition::RIGHT_HAND, "right_hand"},
+		{ArtifactPosition::LEFT_HAND, "left_hand"},
+		{ArtifactPosition::TORSO, "torso"},
+		{ArtifactPosition::RIGHT_RING, "right_ring"},
+		{ArtifactPosition::LEFT_RING, "left_ring"},
+		{ArtifactPosition::FEET, "feet"},
+		{ArtifactPosition::MISC1, "misc1"},
+		{ArtifactPosition::MISC2, "misc2"},
+		{ArtifactPosition::MISC3, "misc3"},
+		{ArtifactPosition::MISC4, "misc4"},
+		{ArtifactPosition::MISC5, "misc5"},
+		{ArtifactPosition::MACH1, "mach1"},
+		{ArtifactPosition::MACH2, "mach2"},
+		{ArtifactPosition::MACH3, "mach3"},
+		{ArtifactPosition::MACH4, "mach4"},
+		{ArtifactPosition::SPELLBOOK, "spellbook"},
+	};
+	auto found = names.find(slot);
+	return found != names.end() ? found->second : "slot" + std::to_string(slot.getNum());
 }
 
 JsonNode artifact(const CArtifactInstance & instance)
@@ -125,7 +149,7 @@ JsonNode hero(const CGHeroInstance & hero)
 		if(!instance || info.locked)
 			continue;
 		JsonNode entry = artifact(*instance);
-		entry["slot"].String() = lowerCase(ArtifactPosition::encode(slot.getNum()));
+		entry["slot"].String() = slotName(slot);
 		worn.push_back(entry);
 	}
 
