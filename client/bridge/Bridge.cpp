@@ -362,9 +362,14 @@ private:
 			return withView([&params](const CCallback & cb) { return reach(cb, params); });
 		if(method == "queries")
 		{
-			JsonNode result;
-			result["queries"] = bridgeAI()->openQuestions();
-			return result;
+			// bridgeAI() takes gameMutex, which withView holds while it reads.
+			const std::shared_ptr<BridgeAI> ai = bridgeAI();
+			return withView([&ai](const CCallback & cb)
+			{
+				JsonNode result;
+				result["queries"] = ai->openQuestions(cb);
+				return result;
+			});
 		}
 		throw RequestError{"unknown_method", "unknown method: " + method};
 	}

@@ -18,6 +18,7 @@ class CBuilding;
 class CCreatureSet;
 class CGObjectInstance;
 class CGTownInstance;
+class IMarket;
 class ResourceSet;
 
 namespace bridge
@@ -45,6 +46,9 @@ JsonNode cost(const ResourceSet & amounts);
 
 /// A rough strength: each creature's AI value times its count, summed. It leaves out the hero.
 si64 strength(const CCreatureSet & creatures);
+
+/// What a market gives between resources: for each ordered pair of two resources, the lot given and the lot received.
+JsonNode marketRates(const IMarket & market);
 
 /// True for a building a player may order: a normal one, or the Grail while a hero carrying it visits the town.
 bool canOrder(const CGTownInstance & town, const CBuilding & building);

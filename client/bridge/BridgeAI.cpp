@@ -89,6 +89,86 @@ ObjectInstanceID objectID(const JsonNode & id, const std::string & field)
 	return ObjectInstanceID(static_cast<int32_t>(id.Integer()));
 }
 
+/// A position as the client writes it: (x,y,z).
+std::string where(const int3 & pos)
+{
+	return "(" + std::to_string(pos.x) + "," + std::to_string(pos.y) + "," + std::to_string(pos.z) + ")";
+}
+
+/// The creatures a dwelling offers now, with their stock and price.
+JsonNode offered(const CGDwelling & dwelling)
+{
+	JsonNode list;
+	list.Vector();
+	for(const auto & [available, creatures] : dwelling.creatures)
+	{
+		for(const CreatureID & each : creatures)
+		{
+			const CCreature * creature = each.toCreature();
+			JsonNode entry;
+			entry["creature"].String() = creature->getJsonKey();
+			entry["name"].String() = creature->getNamePluralTranslated();
+			entry["available"].Integer() = available;
+			entry["cost"] = cost(creature->getFullRecruitCost());
+			list.Vector().push_back(entry);
+		}
+	}
+	return list;
+}
+
+/// One side of an exchange or garrison question: the hero or object and its stacks by slot.
+JsonNode side(const CArmedInstance & armed)
+{
+	JsonNode entry;
+	entry["id"].Integer() = armed.id.getNum();
+	if(const auto * hero = dynamic_cast<const CGHeroInstance *>(&armed))
+		entry["name"].String() = translated(hero->getNameTextID());
+	else if(const auto * town = dynamic_cast<const CGTownInstance *>(&armed))
+		entry["name"].String() = translated(town->getNameTextID());
+	else
+		entry["name"].String() = translated(armed.getObjectName());
+	entry["army"] = army(armed);
+	return entry;
+}
+
+/// A question with the values that change while it is open read again: a dwelling's stock,
+/// the armies of an exchange or a garrison, a market's rates.
+JsonNode current(const CCallback & view, JsonNode question)
+{
+	const auto object = [&view](const JsonNode & id) -> const CGObjectInstance *
+	{
+		return id.isNumber() ? view.tryGetObj(ObjectInstanceID(static_cast<int32_t>(id.Integer()))) : nullptr;
+	};
+	const std::string & kind = question["kind"].String();
+	if(kind == "recruitment")
+	{
+		if(const auto * dwelling = dynamic_cast<const CGDwelling *>(object(question["dwelling"])))
+			question["creatures"] = offered(*dwelling);
+	}
+	else if(kind == "exchange" || kind == "garrison")
+	{
+		std::vector<const JsonNode *> ids;
+		if(kind == "exchange")
+			for(const JsonNode & id : question["heroes"].Vector())
+				ids.push_back(&id);
+		else
+			ids = {&question["army"], &question["hero"]};
+		JsonNode sides;
+		sides.Vector();
+		for(const JsonNode * id : ids)
+			if(const auto * armed = dynamic_cast<const CArmedInstance *>(object(*id)))
+				sides.Vector().push_back(side(*armed));
+		question["sides"] = sides;
+	}
+	else if(kind == "market")
+	{
+		const auto * market = dynamic_cast<const IMarket *>(object(question["market"]));
+		if(market && market->allowsTrade(EMarketMode::RESOURCE_RESOURCE))
+			question["rates"] = marketRates(*market);
+	}
+	return question;
+}
+
 int3 parsePosition(const JsonNode & node, const std::string & field)
 {
 	if(!node["x"].isNumber() || !node["y"].isNumber() || !node["z"].isNumber())
@@ -275,13 +355,13 @@ void BridgeAI::submit(const std::string & method, const JsonNode & params, Reply
 	reply(JsonNode(), RequestError{"no_game", "the game is ending"});
 }
 
-JsonNode BridgeAI::openQuestions() const
+JsonNode BridgeAI::openQuestions(const CCallback & view) const
 {
 	std::scoped_lock lock(mx);
 	JsonNode list;
 	JsonVector & each = list.Vector();
 	for(const auto & [id, question] : questions)
-		each.push_back(question);
+		each.push_back(current(view, question));
 	return list;
 }
 
@@ -296,6 +376,7 @@ void BridgeAI::ask(QuestionID questionID, JsonNode question)
 {
 	if(!live() || !isQuestion(questionID))
 		return;
+	question = current(*cb, std::move(question));
 	question["query"].Integer() = questionID.getNum();
 	{
 		std::scoped_lock lock(mx);
@@ -440,20 +521,7 @@ void BridgeAI::showRecruitmentDialog(const CGDwelling * dwelling, const CArmedIn
 	question["dwelling"].Integer() = dwelling->id.getNum();
 	question["army"].Integer() = dst->id.getNum();
 	question["level"].Integer() = level;
-	JsonVector & offered = question["creatures"].Vector();
-	for(const auto & [available, creatures] : dwelling->creatures)
-	{
-		for(const CreatureID & each : creatures)
-		{
-			const CCreature * creature = each.toCreature();
-			JsonNode entry;
-			entry["creature"].String() = creature->getJsonKey();
-			entry["name"].String() = creature->getNamePluralTranslated();
-			entry["available"].Integer() = available;
-			entry["cost"] = cost(creature->getFullRecruitCost());
-			offered.push_back(entry);
-		}
-	}
+	question["creatures"] = offered(*dwelling);
 	ask(questionID, std::move(question));
 }
 
@@ -755,6 +823,36 @@ std::string BridgeAI::noWayReason(const int3 & to) const
 	return ": no route over the explored map reaches it; every way there may pass an object to visit or fight first (a resource, a chest, a monster), a hero, rock or water";
 }
 
+std::optional<int3> BridgeAI::nearestStep(const CPathsInfo & paths, const int3 & to, const int3 & from) const
+{
+	std::optional<int3> best;
+	const CGPathNode * bestNode = nullptr;
+	double bestDistance = from.dist2d(to);
+	const int3 sizes = act->getMapSize();
+	for(int x = 0; x < sizes.x; ++x)
+	{
+		for(int y = 0; y < sizes.y; ++y)
+		{
+			const int3 tile(x, y, to.z);
+			const CGPathNode * node = paths.getPathInfo(tile);
+			// A plain step only: no object to visit, no fight, no boarding, no monster guarding the tile.
+			if(!node || !node->reachable() || node->action != EPathNodeAction::NORMAL || act->guardingCreaturePosition(tile) != int3(-1, -1, -1))
+				continue;
+			const double distance = tile.dist2d(to);
+			const bool nearer = distance < bestDistance;
+			const bool asNear = bestNode && distance == bestDistance
+				&& (node->turns < bestNode->turns || (node->turns == bestNode->turns && node->moveRemains > bestNode->moveRemains));
+			if(nearer || asNear)
+			{
+				best = tile;
+				bestNode = node;
+				bestDistance = distance;
+			}
+		}
+	}
+	return best;
+}
+
 JsonNode BridgeAI::outcome()
 {
 	std::scoped_lock lock(mx);
@@ -766,7 +864,7 @@ JsonNode BridgeAI::outcome()
 		result["reason"].String() = *reason;
 	JsonVector & open = result["queries"].Vector();
 	for(const auto & [id, question] : questions)
-		open.push_back(question);
+		open.push_back(current(*act, question));
 	JsonVector & said = result["messages"].Vector();
 	for(const std::string & message : messages)
 		said.push_back(JsonNode(message));
@@ -906,10 +1004,31 @@ JsonNode BridgeAI::answer(const JsonNode & params)
 
 JsonNode BridgeAI::moveHero(const JsonNode & params)
 {
-	const ObjectInstanceID heroID = ownHero(params["hero"])->id;
-	const int3 to = parsePosition(params["to"], "to");
+	const CGHeroInstance * mover = ownHero(params["hero"]);
+	const ObjectInstanceID heroID = mover->id;
+	if(mover->isGarrisoned())
+		throw notAllowed("hero " + std::to_string(heroID.getNum()) + " is in the garrison of a town and cannot move: swap_garrison moves it out to the town's gate first");
+	int3 to = parsePosition(params["to"], "to");
 	if(!act->isInTheMap(to))
 		throw badRequest("to is outside the map");
+
+	std::optional<int3> toward;
+	if(params["toward"].Bool() && act->getHero(heroID)->visitablePos() != to)
+	{
+		const CGHeroInstance * hero = act->getHero(heroID);
+		PathfinderCache pathfinder(act.get(), PathfinderOptions(*act));
+		const std::shared_ptr<const CPathsInfo> paths = pathfinder.getPathsInfo(hero);
+		CGPath path;
+		if(!paths->getPath(path, to))
+		{
+			const auto nearest = nearestStep(*paths, to, hero->visitablePos());
+			if(!nearest)
+				throw notAllowed("hero " + std::to_string(heroID.getNum()) + " can reach no tile nearer to " + where(to) + " than " + where(hero->visitablePos())
+					+ ", where it stands: the way on may pass an object to visit or fight first (a resource, a chest, a monster), a hero, rock or water");
+			toward = to;
+			to = *nearest;
+		}
+	}
 
 	Action action = begin();
 	std::string stopped;
@@ -949,7 +1068,7 @@ JsonNode BridgeAI::moveHero(const JsonNode & params)
 		if(!paths->getPath(path, to) || !path.hasNextNode())
 		{
 			if(requests == 0)
-				throw notAllowed("hero " + std::to_string(heroID.getNum()) + " knows no way to " + to.toString() + noWayReason(to));
+				throw notAllowed("hero " + std::to_string(heroID.getNum()) + " knows no way to " + where(to) + noWayReason(to));
 			stopped = "blocked";
 			break;
 		}
@@ -991,10 +1110,11 @@ JsonNode BridgeAI::moveHero(const JsonNode & params)
 		settle(action);
 
 		hero = act->getHero(heroID);
-		if(hero && (hero->visitablePos() != before || hero->movementPointsRemaining() != movementBefore))
+		const bool steppedNow = hero && (hero->visitablePos() != before || hero->movementPointsRemaining() != movementBefore);
+		if(steppedNow)
 			moved = true;
 		// The target is visited from beside it, or fought from there, so the walk ends at it.
-		if(hero && aimedAtTarget)
+		if(steppedNow && aimedAtTarget)
 		{
 			stopped = "arrived";
 			break;
@@ -1027,6 +1147,11 @@ JsonNode BridgeAI::moveHero(const JsonNode & params)
 		result["movement"].Integer() = hero->movementPointsRemaining();
 	}
 	result["stopped"].String() = stopped;
+	if(toward)
+	{
+		result["toward"] = position(*toward);
+		result["target"] = position(to);
+	}
 	return result;
 }
 
@@ -1110,7 +1235,7 @@ JsonNode BridgeAI::recruit(const JsonNode & params)
 		destination = ownArmy(params["to"]);
 		if(town && destination != town && destination != town->getGarrisonHero() && destination != town->getVisitingHero())
 			throw notAllowed("army " + std::to_string(destination->id.getNum()) + " is not in " + translated(town->getNameTextID())
-				+ ": a hero recruits there while in its garrison or standing on its entrance at " + town->visitablePos().toString());
+				+ ": a hero recruits there from its garrison, or while visiting it, standing on the town's position " + where(town->visitablePos()));
 	}
 	else if(town)
 		destination = town->getUpperArmy();

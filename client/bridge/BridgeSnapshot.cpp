@@ -26,6 +26,7 @@
 #include "../../lib/mapObjects/CGCreature.h"
 #include "../../lib/mapObjects/CGHeroInstance.h"
 #include "../../lib/mapObjects/CGTownInstance.h"
+#include "../../lib/mapObjects/IMarket.h"
 #include "../../lib/mapObjects/IOwnableObject.h"
 #include "../../lib/mapObjects/army/CStackInstance.h"
 #include "../../lib/mapping/TerrainTile.h"
@@ -321,6 +322,24 @@ void seenArmy(JsonNode & node, const ArmyDescriptor & seen)
 	}
 	node["strength"].Integer() = total;
 }
+
+/// Whether a hero can stand on the tile, by the pathfinder's rule (PathfinderUtil::evaluateAccessibility): a tile
+/// with an object to visit, unless one is visited from beside it, else a tile without an obstacle.
+bool standableTile(const CCallback & cb, const TerrainTile & tile)
+{
+	if(!tile.entrableTerrain())
+		return false;
+	if(!tile.visitable())
+		return !tile.blocked();
+	for(const ObjectInstanceID & id : tile.visitableObjects)
+	{
+		const CGObjectInstance * object = cb.tryGetObj(id);
+		// A town is blockVisit, but a hero that visits it moves onto its gate.
+		if(object && object->isBlockedVisitable() && object->ID != Obj::TOWN)
+			return false;
+	}
+	return true;
+}
 }
 
 JsonNode cost(const ResourceSet & amounts)
@@ -331,6 +350,29 @@ JsonNode cost(const ResourceSet & amounts)
 		if(amount != 0)
 			node[GameResID::encode(resource.getNum())].Integer() = amount;
 	return node;
+}
+
+JsonNode marketRates(const IMarket & market)
+{
+	JsonNode rates;
+	JsonVector & list = rates.Vector();
+	for(int give = GameResID::WOOD; give < GameResID::COUNT; ++give)
+	{
+		for(int take = GameResID::WOOD; take < GameResID::COUNT; ++take)
+		{
+			int giveLot = 0;
+			int getLot = 0;
+			if(give == take || !market.getOffer(give, take, giveLot, getLot, EMarketMode::RESOURCE_RESOURCE) || giveLot < 1)
+				continue;
+			JsonNode entry;
+			entry["give"].String() = GameResID::encode(give);
+			entry["take"].String() = GameResID::encode(take);
+			entry["give_lot"].Integer() = giveLot;
+			entry["get_lot"].Integer() = getLot;
+			list.push_back(entry);
+		}
+	}
+	return rates;
 }
 
 si64 strength(const CCreatureSet & creatures)
@@ -496,6 +538,16 @@ JsonNode snapshot(const CCallback & cb)
 			withTavern = each;
 	}
 
+	// Every town marketplace of a player trades at the same rates, set by how many it owns.
+	for(const CGTownInstance * each : cb.getTownsInfo())
+	{
+		if(each->allowsTrade(EMarketMode::RESOURCE_RESOURCE))
+		{
+			node["market"]["rates"] = marketRates(*each);
+			break;
+		}
+	}
+
 	// The heroes for hire are the player's, the same in every tavern.
 	JsonVector & tavern = node["tavern"].Vector();
 	if(withTavern)
@@ -560,7 +612,7 @@ JsonNode mapArea(const CCallback & cb, const JsonNode & params)
 			const TerrainTile * tile = cb.getTile(tilePos);
 			const char letter = terrainLetter(*tile);
 			legend[std::string(1, letter)].String() = letter == '*' ? "other" : tile->getTerrain()->getJsonKey();
-			const bool standable = tile->entrableTerrain() && !tile->blocked();
+			const bool standable = standableTile(cb, *tile);
 			if(standable && tile->hasRoad())
 			{
 				legend["="].String() = "road";

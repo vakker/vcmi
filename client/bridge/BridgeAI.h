@@ -16,6 +16,7 @@
 
 class CClient;
 class CGameState;
+struct CPathsInfo;
 
 namespace bridge
 {
@@ -30,8 +31,9 @@ public:
 
 	/// Queue an action for the worker thread. Any thread.
 	void submit(const std::string & method, const JsonNode & params, Reply reply);
-	/// The questions waiting for an answer. Any thread.
-	JsonNode openQuestions() const;
+	/// The questions waiting for an answer, with their current stock, armies and rates. Any thread
+	/// that holds the game state.
+	JsonNode openQuestions(const CCallback & view) const;
 	/// A message from the server, kept while an action runs. Any thread.
 	void serverMessage(const std::string & text);
 
@@ -126,6 +128,8 @@ private:
 	bool together(const CArmedInstance * first, const CArmedInstance * second) const;
 	/// A likely reason that no path reaches a tile, as a clause to append to the error.
 	std::string noWayReason(const int3 & to) const;
+	/// The tile nearest `to` that the hero can step onto without a visit or a fight, if one is nearer than the hero.
+	std::optional<int3> nearestStep(const CPathsInfo & paths, const int3 & to, const int3 & from) const;
 	JsonNode outcome();
 	JsonNode perform(const std::function<void()> & request);
 
