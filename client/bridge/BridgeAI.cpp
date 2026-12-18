@@ -41,6 +41,7 @@
 #include "../../lib/mapObjects/IMarket.h"
 #include "../../lib/mapObjects/army/CCommanderInstance.h"
 #include "../../lib/mapObjects/army/CStackInstance.h"
+#include "../../lib/mapping/TerrainTile.h"
 #include "../../lib/networkPacks/Component.h"
 #include "../../lib/networkPacks/PacksForClient.h"
 #include "../../lib/networkPacks/SaveLocalState.h"
@@ -345,6 +346,20 @@ void BridgeAI::commanderGotLevel(const CCommanderInstance * commander, std::vect
 	ask(questionID, std::move(question));
 }
 
+void BridgeAI::showInfoDialog(EInfoWindowMode type, const std::string & text, const std::vector<Component> & components, int soundID)
+{
+	if(!live())
+		return;
+	JsonNode window;
+	window["text"].String() = text;
+	JsonVector & list = window["components"].Vector();
+	for(const Component & each : components)
+		list.push_back(component(each));
+	std::scoped_lock lock(mx);
+	if(collecting)
+		shown.push_back(std::move(window));
+}
+
 void BridgeAI::showBlockingDialog(const std::string & text, const std::vector<Component> & components, QuestionID questionID, const int soundID, bool selection, bool cancel, bool safeToAutoaccept)
 {
 	JsonNode question;
@@ -425,6 +440,20 @@ void BridgeAI::showRecruitmentDialog(const CGDwelling * dwelling, const CArmedIn
 	question["dwelling"].Integer() = dwelling->id.getNum();
 	question["army"].Integer() = dst->id.getNum();
 	question["level"].Integer() = level;
+	JsonVector & offered = question["creatures"].Vector();
+	for(const auto & [available, creatures] : dwelling->creatures)
+	{
+		for(const CreatureID & each : creatures)
+		{
+			const CCreature * creature = each.toCreature();
+			JsonNode entry;
+			entry["creature"].String() = creature->getJsonKey();
+			entry["name"].String() = creature->getNamePluralTranslated();
+			entry["available"].Integer() = available;
+			entry["cost"] = cost(creature->getFullRecruitCost());
+			offered.push_back(entry);
+		}
+	}
 	ask(questionID, std::move(question));
 }
 
@@ -636,6 +665,7 @@ BridgeAI::Action BridgeAI::begin()
 	lastSentType.clear();
 	collecting = true;
 	messages.clear();
+	shown.clear();
 	return Action{battlesStarted};
 }
 
@@ -684,6 +714,47 @@ std::optional<std::string> BridgeAI::failure() const
 	return std::nullopt;
 }
 
+bool BridgeAI::together(const CArmedInstance * first, const CArmedInstance * second) const
+{
+	if(first == second)
+		return true;
+	auto inTown = [](const CArmedInstance * place, const CArmedInstance * hero)
+	{
+		const auto * town = dynamic_cast<const CGTownInstance *>(place);
+		return town && (town->getVisitingHero() == hero || town->getGarrisonHero() == hero);
+	};
+	if(inTown(first, second) || inTown(second, first))
+		return true;
+	const auto * firstHero = dynamic_cast<const CGHeroInstance *>(first);
+	const auto * secondHero = dynamic_cast<const CGHeroInstance *>(second);
+	if(firstHero && secondHero && firstHero->getVisitedTown() && firstHero->getVisitedTown() == secondHero->getVisitedTown())
+		return true;
+	// An open exchange or garrison query allows a trade between its two armies.
+	std::scoped_lock lock(mx);
+	for(const auto & [questionID, question] : questions)
+	{
+		std::vector<si64> ids;
+		if(question["kind"].String() == "exchange")
+			for(const JsonNode & hero : question["heroes"].Vector())
+				ids.push_back(hero.Integer());
+		else if(question["kind"].String() == "garrison")
+			ids = {question["army"].Integer(), question["hero"].Integer()};
+		if(vstd::contains(ids, first->id.getNum()) && vstd::contains(ids, second->id.getNum()))
+			return true;
+	}
+	return false;
+}
+
+std::string BridgeAI::noWayReason(const int3 & to) const
+{
+	if(!act->isVisible(to))
+		return ": that tile is not explored";
+	const TerrainTile * tile = act->getTile(to);
+	if(tile && tile->blocked() && act->getVisitableObjs(to).empty())
+		return ": that tile is an obstacle with nothing to visit";
+	return ": no route over the explored map reaches it; every way there may pass an object to visit or fight first (a resource, a chest, a monster), a hero, rock or water";
+}
+
 JsonNode BridgeAI::outcome()
 {
 	std::scoped_lock lock(mx);
@@ -699,6 +770,8 @@ JsonNode BridgeAI::outcome()
 	JsonVector & said = result["messages"].Vector();
 	for(const std::string & message : messages)
 		said.push_back(JsonNode(message));
+	result["shown"].Vector() = std::move(shown);
+	shown.clear();
 	return result;
 }
 
@@ -741,7 +814,12 @@ const CArmedInstance * BridgeAI::ownArmy(const JsonNode & id) const
 	if(!army)
 		throw RequestError{"bad_object", "no army " + std::to_string(armyID.getNum())};
 	if(army->getOwner() == playerID)
+	{
+		// The town window shows the garrison hero's army as the town's garrison (getUpperArmy).
+		if(const auto * town = dynamic_cast<const CGTownInstance *>(army))
+			return town->getUpperArmy();
 		return army;
+	}
 	// An open garrison or exchange lets the player reach the other army too.
 	std::scoped_lock lock(mx);
 	for(const auto & [questionID, question] : questions)
@@ -871,7 +949,7 @@ JsonNode BridgeAI::moveHero(const JsonNode & params)
 		if(!paths->getPath(path, to) || !path.hasNextNode())
 		{
 			if(requests == 0)
-				throw notAllowed("hero " + std::to_string(heroID.getNum()) + " knows no way to " + to.toString());
+				throw notAllowed("hero " + std::to_string(heroID.getNum()) + " knows no way to " + to.toString() + noWayReason(to));
 			stopped = "blocked";
 			break;
 		}
@@ -933,7 +1011,8 @@ JsonNode BridgeAI::moveHero(const JsonNode & params)
 	}
 
 	JsonNode result = outcome();
-	const bool done = moved || stopped == "arrived";
+	// A hero that is gone after a request lost a battle or left the map: the walk happened.
+	const bool done = moved || stopped == "arrived" || (stopped == "hero_gone" && requests > 0);
 	result["done"].Bool() = done;
 	if(done)
 		result.Struct().erase("reason");
@@ -1011,18 +1090,30 @@ JsonNode BridgeAI::recruit(const JsonNode & params)
 		}
 	}
 	if(!creatureID)
-		throw notAllowed(key + " is not for hire there");
+	{
+		std::vector<std::string> offered;
+		for(const auto & [amount, creatures] : dwelling->creatures)
+			for(const CreatureID & each : creatures)
+				offered.push_back(each.toCreature()->getJsonKey() + " (" + each.toCreature()->getNamePluralTranslated() + ", " + std::to_string(amount) + ")");
+		throw notAllowed(key + " is not for hire there; for hire: " + (offered.empty() ? std::string("nothing") : boost::algorithm::join(offered, ", ")));
+	}
 	if(count > available)
 		throw notAllowed("only " + std::to_string(available) + " " + key + " are for hire there");
 	const ResourceSet price = creatureID->toCreature()->getFullRecruitCost() * count;
 	if(!act->getResourceAmount().canAfford(price))
 		throw notAllowed("the player cannot afford " + std::to_string(count) + " " + key);
 
+	const auto * town = dynamic_cast<const CGTownInstance *>(dwelling);
 	const CArmedInstance * destination = nullptr;
 	if(!params["to"].isNull())
+	{
 		destination = ownArmy(params["to"]);
-	else if(const auto * town = dynamic_cast<const CGTownInstance *>(dwelling))
-		destination = town;
+		if(town && destination != town && destination != town->getGarrisonHero() && destination != town->getVisitingHero())
+			throw notAllowed("army " + std::to_string(destination->id.getNum()) + " is not in " + translated(town->getNameTextID())
+				+ ": a hero recruits there while in its garrison or standing on its entrance at " + town->visitablePos().toString());
+	}
+	else if(town)
+		destination = town->getUpperArmy();
 	else
 	{
 		std::scoped_lock lock(mx);
@@ -1091,6 +1182,9 @@ JsonNode BridgeAI::moveStack(const JsonNode & params)
 	const CArmedInstance * destination = ownArmy(to["army"]);
 	if(!from["slot"].isNumber())
 		throw badRequest("from.slot must be a slot number");
+	if(!together(source, destination))
+		throw notAllowed("armies " + std::to_string(source->id.getNum()) + " and " + std::to_string(destination->id.getNum())
+			+ " are not together: a hero trades stacks with a town while in its garrison or standing on its entrance, and with another hero in the same town or while they meet");
 	const SlotID sourceSlot(static_cast<int32_t>(from["slot"].Integer()));
 	const CStackInstance * stack = source->getStackPtr(sourceSlot);
 	if(!stack)
@@ -1111,8 +1205,12 @@ JsonNode BridgeAI::moveStack(const JsonNode & params)
 		throw badRequest("the stack is in that slot already");
 
 	const CStackInstance * there = destination->getStackPtr(targetSlot);
-	if(count < whole && there && there->getCreatureID() != stack->getCreatureID())
+	const bool swaps = there && there->getCreatureID() != stack->getCreatureID();
+	if(count < whole && swaps)
 		throw notAllowed("part of a stack can join only an empty slot or the same creature");
+	if(source != destination && count == whole && !swaps && source->stacksCount() == 1 && source->needsLastStack())
+		throw notAllowed("army " + std::to_string(source->id.getNum()) + " keeps at least one creature: move fewer than "
+			+ std::to_string(whole) + ", or give it another stack first");
 
 	return perform([&]()
 	{
@@ -1207,9 +1305,15 @@ JsonNode BridgeAI::trade(const JsonNode & params)
 			if(question["kind"].String() == "market" && question["market"].Integer() == marketID.getNum() && question["hero"].isNumber())
 				hero = act->getHero(ObjectInstanceID(static_cast<int32_t>(question["hero"].Integer())));
 	}
-	return perform([&]()
+	JsonNode result = perform([&]()
 	{
 		act->trade(marketID, EMarketMode::RESOURCE_RESOURCE, TradeItemSell(*give), TradeItemBuy(*take), amount, hero);
 	});
+	if(result["done"].Bool())
+	{
+		result["gave"][params["give"].String()].Integer() = amount;
+		result["got"][params["take"].String()].Integer() = static_cast<si64>(amount / lot) * lotGets;
+	}
+	return result;
 }
 }

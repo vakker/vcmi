@@ -18,6 +18,7 @@ class CBuilding;
 class CCreatureSet;
 class CGObjectInstance;
 class CGTownInstance;
+class ResourceSet;
 
 namespace bridge
 {
@@ -38,6 +39,12 @@ std::string primarySkillName(const PrimarySkill & skill);
 
 /// The stacks of an army: slot, creature key, name and count.
 JsonNode army(const CCreatureSet & creatures);
+
+/// A price: only the resources it takes.
+JsonNode cost(const ResourceSet & amounts);
+
+/// A rough strength: each creature's AI value times its count, summed. It leaves out the hero.
+si64 strength(const CCreatureSet & creatures);
 
 /// True for a building a player may order: a normal one, or the Grail while a hero carrying it visits the town.
 bool canOrder(const CGTownInstance & town, const CBuilding & building);

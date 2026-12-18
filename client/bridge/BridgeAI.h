@@ -42,6 +42,7 @@ public:
 	void yourTurn(QuestionID questionID) override;
 	void heroGotLevel(const CGHeroInstance * hero, PrimarySkill pskill, const std::vector<SecondarySkill> & skills, bool moreLevelsFollow, QuestionID questionID) override;
 	void commanderGotLevel(const CCommanderInstance * commander, std::vector<ui32> skills, bool moreLevelsFollow, QuestionID questionID) override;
+	void showInfoDialog(EInfoWindowMode type, const std::string & text, const std::vector<Component> & components, int soundID) override;
 	void showBlockingDialog(const std::string & text, const std::vector<Component> & components, QuestionID questionID, const int soundID, bool selection, bool cancel, bool safeToAutoaccept) override;
 	void showGarrisonDialog(const CArmedInstance * up, const CGHeroInstance * down, QuestionID questionID, const MetaString & customTitle) override;
 	void showTeleportDialog(const CGHeroInstance * hero, TeleportChannelID channel, TTeleportExitsList exits, bool impassable, QuestionID questionID) override;
@@ -104,6 +105,7 @@ private:
 	std::string lastSentType;
 	bool collecting = false;
 	std::vector<std::string> messages;
+	JsonVector shown;
 
 	std::thread worker;
 	std::thread::id workerID;
@@ -120,6 +122,10 @@ private:
 	void barrier();
 	/// Why the last request of the action failed, or nothing. Needs mx.
 	std::optional<std::string> failure() const;
+	/// True when the two armies may exchange stacks, by the rule of CGameHandler::isAllowedExchange.
+	bool together(const CArmedInstance * first, const CArmedInstance * second) const;
+	/// A likely reason that no path reaches a tile, as a clause to append to the error.
+	std::string noWayReason(const int3 & to) const;
 	JsonNode outcome();
 	JsonNode perform(const std::function<void()> & request);
 

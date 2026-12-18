@@ -22,6 +22,7 @@
 #include "../../lib/entities/faction/CTown.h"
 #include "../../lib/entities/hero/CHero.h"
 #include "../../lib/entities/hero/CHeroClass.h"
+#include "../../lib/gameState/InfoAboutArmy.h"
 #include "../../lib/mapObjects/CGCreature.h"
 #include "../../lib/mapObjects/CGHeroInstance.h"
 #include "../../lib/mapObjects/CGTownInstance.h"
@@ -62,17 +63,6 @@ JsonNode resources(const ResourceSet & amounts)
 		node[GameResID::encode(index)].Integer() = amounts[GameResID(index)];
 	for(const auto & [resource, amount] : amounts)
 		node[GameResID::encode(resource.getNum())].Integer() = amount;
-	return node;
-}
-
-/// A price: only the resources it takes.
-JsonNode cost(const ResourceSet & amounts)
-{
-	JsonNode node;
-	node.Struct();
-	for(const auto & [resource, amount] : amounts)
-		if(amount != 0)
-			node[GameResID::encode(resource.getNum())].Integer() = amount;
 	return node;
 }
 
@@ -188,6 +178,7 @@ JsonNode hero(const CGHeroInstance & hero)
 		node["town"].Integer() = town->id.getNum();
 	node["in_boat"].Bool() = hero.inBoat();
 	node["army"] = army(hero);
+	node["strength"].Integer() = strength(hero);
 	return node;
 }
 
@@ -230,6 +221,23 @@ JsonNode town(const CCallback & cb, const CGTownInstance & town)
 		entry["name"].String() = building->getNameTranslated();
 		entry["cost"] = cost(building->resources);
 		entry["affordable"].Bool() = stock.canAfford(building->resources);
+		const std::string description = building->getDescriptionTranslated();
+		if(!description.empty())
+			entry["description"].String() = description;
+		if(id.isDwelling())
+		{
+			const auto level = static_cast<std::size_t>(BuildingID::getLevelIndexFromDwelling(id));
+			const auto upgrade = static_cast<std::size_t>(BuildingID::getUpgradeNoFromDwelling(id));
+			const auto & tiers = town.getTown()->creatures;
+			if(level < tiers.size() && upgrade < tiers[level].size())
+			{
+				const CCreature * creature = tiers[level][upgrade].toCreature();
+				JsonNode & dwelling = entry["dwelling"];
+				dwelling["creature"].String() = creature->getJsonKey();
+				dwelling["name"].String() = creature->getNamePluralTranslated();
+				dwelling["level"].Integer() = static_cast<int>(level) + 1;
+			}
+		}
 		canBuild.push_back(entry);
 	}
 
@@ -255,7 +263,9 @@ JsonNode town(const CCallback & cb, const CGTownInstance & town)
 		node["garrison_hero"].Integer() = hero->id.getNum();
 	if(const CGHeroInstance * hero = town.getVisitingHero())
 		node["visiting_hero"].Integer() = hero->id.getNum();
-	node["army"] = army(town);
+	// The garrison row of the town window: the garrison hero's army when there is one (getUpperArmy).
+	node["army"] = army(*town.getUpperArmy());
+	node["strength"].Integer() = strength(*town.getUpperArmy());
 	return node;
 }
 
@@ -276,6 +286,59 @@ char terrainLetter(const TerrainTile & tile)
 	const int index = tile.getTerrainID().getNum();
 	return index >= 0 && index < 26 ? static_cast<char>('a' + index) : '*';
 }
+
+/// The army of another player's hero or town as the game shows it, exact counts or quantity
+/// ranges, and its strength as in strength(), a range counted at its middle.
+void seenArmy(JsonNode & node, const ArmyDescriptor & seen)
+{
+	JsonVector & stacks = node["army"].Vector();
+	si64 total = 0;
+	for(const auto & [slot, stack] : seen)
+	{
+		const CCreature * creature = stack.getCreature();
+		if(!creature)
+			continue;
+		JsonNode entry;
+		entry["slot"].Integer() = slot.getNum();
+		entry["creature"].String() = creature->getJsonKey();
+		entry["name"].String() = creature->getNamePluralTranslated();
+		if(seen.isDetailed)
+		{
+			entry["count"].Integer() = stack.getCount();
+			total += static_cast<si64>(creature->getAIValue()) * stack.getCount();
+		}
+		else
+		{
+			// A rough count holds the quantity id; 0 means unknown.
+			const auto quantity = static_cast<CCreature::CreatureQuantityId>(stack.getCount());
+			if(quantity >= CCreature::CreatureQuantityId::FEW && quantity <= CCreature::CreatureQuantityId::LEGION)
+			{
+				entry["quantity"].String() = CCreature::getQuantityRangeStringForId(quantity);
+				total += static_cast<si64>(creature->getAIValue()) * CCreature::estimateCreatureCount(stack.getCount());
+			}
+		}
+		stacks.push_back(entry);
+	}
+	node["strength"].Integer() = total;
+}
+}
+
+JsonNode cost(const ResourceSet & amounts)
+{
+	JsonNode node;
+	node.Struct();
+	for(const auto & [resource, amount] : amounts)
+		if(amount != 0)
+			node[GameResID::encode(resource.getNum())].Integer() = amount;
+	return node;
+}
+
+si64 strength(const CCreatureSet & creatures)
+{
+	si64 total = 0;
+	for(const auto & [slot, stack] : creatures.Slots())
+		total += static_cast<si64>(stack->getCreature()->getAIValue()) * stack->getCount();
+	return total;
 }
 
 JsonNode position(const int3 & pos)
@@ -359,6 +422,7 @@ JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object)
 	if(object.getOwner().isValidPlayer())
 		node["owner"].String() = object.getOwner().toString();
 
+	const bool foreign = object.getOwner() != *cb.getPlayerID();
 	if(const auto * monster = dynamic_cast<const CGCreature *>(&object))
 	{
 		node["creature"].String() = monster->getCreature()->getJsonKey();
@@ -366,12 +430,35 @@ JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object)
 		{
 			const auto quantity = monster->Slots().begin()->second->getQuantityID();
 			node["quantity"].String() = CCreature::getQuantityRangeStringForId(quantity);
+			node["strength"].Integer() = static_cast<si64>(monster->getCreature()->getAIValue()) * CCreature::estimateCreatureCount(static_cast<ui32>(quantity));
 		}
 	}
 	else if(const auto * hero = dynamic_cast<const CGHeroInstance *>(&object))
+	{
 		node["hero"].String() = hero->getHeroTypeID().toHeroType()->getJsonKey();
+		InfoAboutHero info;
+		try
+		{
+			if(foreign && cb.getHeroInfo(hero, info))
+				seenArmy(node, info.army);
+		}
+		catch(const std::runtime_error &) // getHeroInfo throws for a hero not visible to the player
+		{
+		}
+	}
 	else if(const auto * town = dynamic_cast<const CGTownInstance *>(&object))
+	{
 		node["faction"].String() = town->getFaction()->getJsonKey();
+		InfoAboutTown info;
+		try
+		{
+			if(foreign && cb.getTownInfo(town, info))
+				seenArmy(node, info.army);
+		}
+		catch(const std::runtime_error &) // getTownInfo throws for a town not visible to the player
+		{
+		}
+	}
 	return node;
 }
 
@@ -474,6 +561,12 @@ JsonNode mapArea(const CCallback & cb, const JsonNode & params)
 			const char letter = terrainLetter(*tile);
 			legend[std::string(1, letter)].String() = letter == '*' ? "other" : tile->getTerrain()->getJsonKey();
 			const bool standable = tile->entrableTerrain() && !tile->blocked();
+			if(standable && tile->hasRoad())
+			{
+				legend["="].String() = "road";
+				row += '=';
+				continue;
+			}
 			row += standable || letter == '*' ? letter : static_cast<char>(std::toupper(letter));
 		}
 		rows.push_back(JsonNode(row));
