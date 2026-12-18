@@ -484,7 +484,12 @@ void ApplyClientNetPackVisitor::visitPlayerEndsGame(PlayerEndsGame & pack)
 		{
 		logAi->info("All players have ended the game. Ending game.");
 
-		GAME->onShutdownRequested(settings["session"]["spectate"].Bool()); // if spectator is active ask to close client or not
+		const bool ask = settings["session"]["spectate"].Bool(); // if spectator is active ask to close client or not
+		// The shutdown exception ends the main loop, so it must be thrown on the main thread
+		if(ENGINE)
+			ENGINE->dispatchMainThread([ask](){ GAME->onShutdownRequested(ask); });
+		else
+			GAME->onShutdownRequested(ask);
 		}
 	}
 }
