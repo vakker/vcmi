@@ -11,19 +11,220 @@
 #include "../GameInstance.h"
 
 #include "../../lib/CCreatureHandler.h"
+#include "../../lib/CPlayerState.h"
+#include "../../lib/CSkillHandler.h"
+#include "../../lib/GameLibrary.h"
 #include "../../lib/ResourceSet.h"
+#include "../../lib/entities/artifact/CArtifact.h"
+#include "../../lib/entities/artifact/CArtifactInstance.h"
+#include "../../lib/entities/building/CBuilding.h"
 #include "../../lib/entities/faction/CFaction.h"
+#include "../../lib/entities/faction/CTown.h"
 #include "../../lib/entities/hero/CHero.h"
 #include "../../lib/entities/hero/CHeroClass.h"
+#include "../../lib/mapObjects/CGCreature.h"
 #include "../../lib/mapObjects/CGHeroInstance.h"
 #include "../../lib/mapObjects/CGTownInstance.h"
+#include "../../lib/mapObjects/IOwnableObject.h"
 #include "../../lib/mapObjects/army/CStackInstance.h"
+#include "../../lib/mapping/TerrainTile.h"
+#include "../../lib/pathfinder/CGPathNode.h"
+#include "../../lib/pathfinder/PathfinderCache.h"
+#include "../../lib/pathfinder/PathfinderOptions.h"
+#include "../../lib/spells/CSpellHandler.h"
 #include "../../lib/texts/ITranslator.h"
+#include "../../lib/texts/MetaString.h"
 
 namespace bridge
 {
 namespace
 {
+constexpr int MAX_AREA_SIDE = 72;
+constexpr int MAX_REACH_TURNS = 7;
+
+// Map and campaign texts resolve only through the client's translator.
+std::string translated(const std::string & textID)
+{
+	return GAME->translator().translate(textID);
+}
+
+std::string translated(const MetaString & text)
+{
+	return text.toString(&GAME->translator());
+}
+
+std::string lowerCase(std::string text)
+{
+	boost::algorithm::to_lower(text);
+	return text;
+}
+
+JsonNode resources(const ResourceSet & amounts)
+{
+	JsonNode node;
+	node.Struct();
+	// The seven standard resources always appear; resources added by mods only when held.
+	for(int index = GameResID::WOOD; index < GameResID::COUNT; ++index)
+		node[GameResID::encode(index)].Integer() = amounts[GameResID(index)];
+	for(const auto & [resource, amount] : amounts)
+		node[GameResID::encode(resource.getNum())].Integer() = amount;
+	return node;
+}
+
+JsonNode primarySkills(const CGHeroInstance & hero)
+{
+	JsonNode node;
+	node["attack"].Integer() = hero.getPrimSkillLevel(PrimarySkill::ATTACK);
+	node["defense"].Integer() = hero.getPrimSkillLevel(PrimarySkill::DEFENSE);
+	node["spell_power"].Integer() = hero.getPrimSkillLevel(PrimarySkill::SPELL_POWER);
+	node["knowledge"].Integer() = hero.getPrimSkillLevel(PrimarySkill::KNOWLEDGE);
+	return node;
+}
+
+JsonNode artifact(const CArtifactInstance & instance)
+{
+	const CArtifact * type = instance.getType();
+	JsonNode node;
+	node["artifact"].String() = type->getJsonKey();
+	node["name"].String() = type->getNameTranslated();
+	return node;
+}
+
+JsonNode hero(const CGHeroInstance & hero)
+{
+	JsonNode node;
+	node["id"].Integer() = hero.id.getNum();
+	node["name"].String() = translated(hero.getNameTextID());
+	node["hero"].String() = hero.getHeroTypeID().toHeroType()->getJsonKey();
+	node["class"].String() = hero.getHeroClass()->getJsonKey();
+	node["position"] = position(hero.visitablePos());
+	node["level"].Integer() = hero.level;
+	node["experience"].Integer() = hero.exp;
+	node["mana"].Integer() = hero.mana;
+	node["mana_max"].Integer() = hero.manaLimit();
+	node["movement"].Integer() = hero.movementPointsRemaining();
+	node["movement_max"].Integer() = hero.movementPointsLimit();
+	node["primary"] = primarySkills(hero);
+
+	JsonVector & secondary = node["secondary"].Vector();
+	for(const auto & [skill, level] : hero.secSkills)
+	{
+		if(skill == SecondarySkill::NONE)
+			continue;
+		JsonNode entry;
+		entry["skill"].String() = skill.toSkill()->getJsonKey();
+		entry["name"].String() = skill.toSkill()->getNameTranslated();
+		entry["level"].Integer() = level;
+		secondary.push_back(entry);
+	}
+
+	JsonVector & worn = node["artifacts"].Vector();
+	for(const auto & [slot, info] : hero.artifactsWorn)
+	{
+		const CArtifactInstance * instance = info.getArt();
+		if(!instance || info.locked)
+			continue;
+		JsonNode entry = artifact(*instance);
+		entry["slot"].String() = lowerCase(ArtifactPosition::encode(slot.getNum()));
+		worn.push_back(entry);
+	}
+
+	JsonVector & backpack = node["backpack"].Vector();
+	for(const auto & info : hero.artifactsInBackpack)
+		if(const CArtifactInstance * instance = info.getArt())
+			backpack.push_back(artifact(*instance));
+
+	JsonVector & spells = node["spells"].Vector();
+	if(hero.hasSpellbook())
+	{
+		for(const SpellID & id : hero.getSpellsInSpellbook())
+		{
+			const CSpell * spell = id.toSpell();
+			if(!spell)
+				continue;
+			JsonNode entry;
+			entry["spell"].String() = spell->getJsonKey();
+			entry["name"].String() = spell->getNameTranslated();
+			spells.push_back(entry);
+		}
+	}
+
+	if(const CGTownInstance * town = hero.getVisitedTown())
+		node["town"].Integer() = town->id.getNum();
+	node["in_boat"].Bool() = hero.inBoat();
+	node["army"] = army(hero);
+	return node;
+}
+
+JsonNode town(const CGTownInstance & town)
+{
+	JsonNode node;
+	node["id"].Integer() = town.id.getNum();
+	node["name"].String() = translated(town.getNameTextID());
+	node["faction"].String() = town.getFaction()->getJsonKey();
+	node["position"] = position(town.visitablePos());
+	node["hall_level"].Integer() = town.hallLevel();
+	node["fort_level"].Integer() = town.fortLevel();
+	node["mage_guild_level"].Integer() = town.mageGuildLevel();
+	node["built_today"].Bool() = town.built > 0;
+
+	JsonVector & buildings = node["buildings"].Vector();
+	for(const BuildingID & id : town.getBuildings())
+	{
+		const auto & all = town.getTown()->buildings;
+		auto found = all.find(id);
+		if(found == all.end())
+			continue;
+		JsonNode entry;
+		entry["building"].String() = found->second->getJsonKey();
+		entry["name"].String() = found->second->getNameTranslated();
+		buildings.push_back(entry);
+	}
+
+	JsonVector & recruits = node["recruits"].Vector();
+	for(std::size_t level = 0; level < town.creatures.size(); ++level)
+	{
+		const auto & [available, creatures] = town.creatures[level];
+		if(creatures.empty())
+			continue;
+		// The list holds what its dwellings offer, the best upgrade last.
+		const CCreature * creature = creatures.back().toCreature();
+		JsonNode entry;
+		entry["level"].Integer() = static_cast<int>(level) + 1;
+		entry["creature"].String() = creature->getJsonKey();
+		entry["name"].String() = creature->getNamePluralTranslated();
+		entry["available"].Integer() = available;
+		recruits.push_back(entry);
+	}
+
+	node["income"] = resources(town.dailyIncome());
+	if(const CGHeroInstance * hero = town.getGarrisonHero())
+		node["garrison_hero"].Integer() = hero->id.getNum();
+	if(const CGHeroInstance * hero = town.getVisitingHero())
+		node["visiting_hero"].Integer() = hero->id.getNum();
+	node["army"] = army(town);
+	return node;
+}
+
+int clampedParam(const JsonNode & params, const std::string & key, int fallback)
+{
+	const JsonNode & value = params[key];
+	if(value.isNull())
+		return fallback;
+	if(!value.isNumber())
+		throw RequestError{"bad_request", key + " must be a number"};
+	return static_cast<int>(value.Integer());
+}
+
+/// One character per terrain, stable across calls: a letter from the
+/// terrain's index, or '*' for terrains past the alphabet.
+char terrainLetter(const TerrainTile & tile)
+{
+	const int index = tile.getTerrainID().getNum();
+	return index >= 0 && index < 26 ? static_cast<char>('a' + index) : '*';
+}
+}
+
 JsonNode position(const int3 & pos)
 {
 	JsonNode node;
@@ -31,6 +232,11 @@ JsonNode position(const int3 & pos)
 	node["y"].Integer() = pos.y;
 	node["z"].Integer() = pos.z;
 	return node;
+}
+
+std::string colorName(const PlayerColor & color)
+{
+	return color.isValidPlayer() ? color.toString() : "neutral";
 }
 
 JsonNode army(const CCreatureSet & creatures)
@@ -50,55 +256,6 @@ JsonNode army(const CCreatureSet & creatures)
 	return node;
 }
 
-JsonNode resources(const ResourceSet & amounts)
-{
-	JsonNode node;
-	node.Struct();
-	// The seven standard resources always appear; resources added by mods only when held.
-	for(int index = GameResID::WOOD; index < GameResID::COUNT; ++index)
-		node[GameResID::encode(index)].Integer() = amounts[GameResID(index)];
-	for(const auto & [resource, amount] : amounts)
-		node[GameResID::encode(resource.getNum())].Integer() = amount;
-	return node;
-}
-
-// Map and campaign texts resolve only through the client's translator.
-std::string translated(const std::string & textID)
-{
-	return GAME->translator().translate(textID);
-}
-
-JsonNode hero(const CGHeroInstance & hero)
-{
-	JsonNode node;
-	node["id"].Integer() = hero.id.getNum();
-	node["name"].String() = translated(hero.getNameTextID());
-	node["hero"].String() = hero.getHeroTypeID().toHeroType()->getJsonKey();
-	node["class"].String() = hero.getHeroClass()->getJsonKey();
-	node["position"] = position(hero.visitablePos());
-	node["level"].Integer() = hero.level;
-	node["experience"].Integer() = hero.exp;
-	node["mana"].Integer() = hero.mana;
-	node["mana_max"].Integer() = hero.manaLimit();
-	node["movement"].Integer() = hero.movementPointsRemaining();
-	node["movement_max"].Integer() = hero.movementPointsLimit();
-	node["army"] = army(hero);
-	return node;
-}
-
-JsonNode town(const CGTownInstance & town)
-{
-	JsonNode node;
-	node["id"].Integer() = town.id.getNum();
-	node["name"].String() = translated(town.getNameTextID());
-	node["faction"].String() = town.getFaction()->getJsonKey();
-	node["position"] = position(town.visitablePos());
-	node["buildings"].Integer() = town.getBuildings().size();
-	node["army"] = army(town);
-	return node;
-}
-}
-
 JsonNode date(const CCallback & cb)
 {
 	const Calendar calendar = cb.getCalendar();
@@ -110,12 +267,59 @@ JsonNode date(const CCallback & cb)
 	return node;
 }
 
-JsonNode snapshot(const CCallback & cb)
+JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object)
 {
 	JsonNode node;
-	node["color"].String() = cb.getPlayerID()->toString();
+	node["id"].Integer() = object.id.getNum();
+	node["type"].String() = object.getTypeName();
+	node["subtype"].String() = object.getSubtypeName();
+	// What the player reads when hovering over the object, its lines joined on one line.
+	const std::string hover = translated(object.getHoverText(*cb.getPlayerID()));
+	std::vector<std::string> lines;
+	boost::algorithm::split(lines, hover, boost::is_any_of("\n"));
+	for(auto & line : lines)
+		boost::algorithm::trim(line);
+	std::erase_if(lines, [](const std::string & line) { return line.empty(); });
+	node["name"].String() = boost::algorithm::join(lines, "; ");
+	node["position"] = position(object.visitablePos());
+	if(object.getOwner().isValidPlayer())
+		node["owner"].String() = object.getOwner().toString();
+
+	if(const auto * monster = dynamic_cast<const CGCreature *>(&object))
+	{
+		node["creature"].String() = monster->getCreature()->getJsonKey();
+		if(!monster->Slots().empty())
+		{
+			const auto quantity = monster->Slots().begin()->second->getQuantityID();
+			node["quantity"].String() = CCreature::getQuantityRangeStringForId(quantity);
+		}
+	}
+	else if(const auto * hero = dynamic_cast<const CGHeroInstance *>(&object))
+		node["hero"].String() = hero->getHeroTypeID().toHeroType()->getJsonKey();
+	else if(const auto * town = dynamic_cast<const CGTownInstance *>(&object))
+		node["faction"].String() = town->getFaction()->getJsonKey();
+	return node;
+}
+
+JsonNode snapshot(const CCallback & cb)
+{
+	const PlayerColor color = *cb.getPlayerID();
+	JsonNode node;
+	node["color"].String() = color.toString();
 	node["date"] = date(cb);
 	node["resources"] = resources(cb.getResourceAmount());
+
+	ResourceSet income;
+	JsonVector & owned = node["owned"].Vector();
+	for(const CGObjectInstance * object : cb.getPlayerState(color)->getOwnedObjects())
+	{
+		if(const IOwnableObject * ownable = object->asOwnable())
+			income += ownable->dailyIncome();
+		if(dynamic_cast<const CGHeroInstance *>(object) || dynamic_cast<const CGTownInstance *>(object))
+			continue;
+		owned.push_back(mapObject(cb, *object));
+	}
+	node["income"] = resources(income);
 
 	JsonVector & heroes = node["heroes"].Vector();
 	for(const CGHeroInstance * each : cb.getHeroesInfo())
@@ -125,6 +329,121 @@ JsonNode snapshot(const CCallback & cb)
 	for(const CGTownInstance * each : cb.getTownsInfo())
 		towns.push_back(town(*each));
 
+	return node;
+}
+
+JsonNode mapArea(const CCallback & cb, const JsonNode & params)
+{
+	const int3 size = cb.getMapSize();
+	const int z = clampedParam(params, "z", 0);
+	if(z < 0 || z >= size.z)
+		throw RequestError{"bad_request", "z must be from 0 to " + std::to_string(size.z - 1)};
+
+	const int x0 = std::clamp(clampedParam(params, "x", 0), 0, size.x - 1);
+	const int y0 = std::clamp(clampedParam(params, "y", 0), 0, size.y - 1);
+	const int width = std::min(clampedParam(params, "width", size.x - x0), size.x - x0);
+	const int height = std::min(clampedParam(params, "height", size.y - y0), size.y - y0);
+	if(width < 1 || height < 1)
+		throw RequestError{"bad_request", "width and height must be at least 1"};
+	if(width > MAX_AREA_SIDE || height > MAX_AREA_SIDE)
+		throw RequestError{"bad_request", "an area is at most " + std::to_string(MAX_AREA_SIDE) + " by " + std::to_string(MAX_AREA_SIDE) + " tiles; pass x, y, width and height"};
+
+	JsonNode node;
+	node["size"]["width"].Integer() = size.x;
+	node["size"]["height"].Integer() = size.y;
+	node["size"]["levels"].Integer() = size.z;
+	node["area"]["x"].Integer() = x0;
+	node["area"]["y"].Integer() = y0;
+	node["area"]["z"].Integer() = z;
+	node["area"]["width"].Integer() = width;
+	node["area"]["height"].Integer() = height;
+
+	JsonNode & legend = node["legend"];
+	legend.Struct();
+	JsonVector & rows = node["rows"].Vector();
+	for(int y = y0; y < y0 + height; ++y)
+	{
+		std::string row;
+		row.reserve(width);
+		for(int x = x0; x < x0 + width; ++x)
+		{
+			const int3 tilePos(x, y, z);
+			if(!cb.isVisible(tilePos))
+			{
+				row += '?';
+				continue;
+			}
+			const TerrainTile * tile = cb.getTile(tilePos);
+			const char letter = terrainLetter(*tile);
+			legend[std::string(1, letter)].String() = letter == '*' ? "other" : tile->getTerrain()->getJsonKey();
+			const bool standable = tile->entrableTerrain() && !tile->blocked();
+			row += standable || letter == '*' ? letter : static_cast<char>(std::toupper(letter));
+		}
+		rows.push_back(JsonNode(row));
+	}
+
+	JsonVector & objects = node["objects"].Vector();
+	for(const CGObjectInstance * object : cb.getAllVisitableObjs())
+	{
+		const int3 at = object->visitablePos();
+		if(at.z == z && at.x >= x0 && at.x < x0 + width && at.y >= y0 && at.y < y0 + height)
+			objects.push_back(mapObject(cb, *object));
+	}
+	return node;
+}
+
+JsonNode reach(const CCallback & cb, const JsonNode & params)
+{
+	if(!params["hero"].isNumber())
+		throw RequestError{"bad_request", "reach needs params.hero, a hero id from snapshot"};
+	const int turns = clampedParam(params, "turns", 1);
+	if(turns < 0 || turns > MAX_REACH_TURNS)
+		throw RequestError{"bad_request", "turns must be from 0 to " + std::to_string(MAX_REACH_TURNS)};
+
+	const ObjectInstanceID heroID(static_cast<int32_t>(params["hero"].Integer()));
+	const CGHeroInstance * hero = nullptr;
+	for(const CGHeroInstance * each : cb.getHeroesInfo())
+		if(each->id == heroID)
+			hero = each;
+	if(!hero)
+		throw RequestError{"bad_hero", "no hero " + std::to_string(heroID.getNum()) + " of this player; see snapshot"};
+
+	// The same pathfinder the player's clicks use: fog of war, guards, roads and boats count.
+	PathfinderCache pathfinder(&cb, PathfinderOptions(cb));
+	const std::shared_ptr<const CPathsInfo> paths = pathfinder.getPathsInfo(hero);
+
+	struct Reached
+	{
+		const CGObjectInstance * object;
+		int turns;
+		int moveLeft;
+	};
+	std::vector<Reached> reached;
+	for(const CGObjectInstance * object : cb.getAllVisitableObjs())
+	{
+		if(object == hero)
+			continue;
+		const CGPathNode * pathNode = paths->getPathInfo(object->visitablePos());
+		if(!pathNode || !pathNode->reachable() || pathNode->turns > turns)
+			continue;
+		reached.push_back({object, pathNode->turns, pathNode->moveRemains});
+	}
+	std::stable_sort(reached.begin(), reached.end(), [](const Reached & a, const Reached & b)
+	{
+		return a.turns != b.turns ? a.turns < b.turns : a.moveLeft > b.moveLeft;
+	});
+
+	JsonNode node;
+	node["hero"].Integer() = hero->id.getNum();
+	node["position"] = position(hero->visitablePos());
+	JsonVector & objects = node["objects"].Vector();
+	for(const Reached & each : reached)
+	{
+		JsonNode entry = mapObject(cb, *each.object);
+		entry["turns"].Integer() = each.turns;
+		entry["move_left"].Integer() = each.moveLeft;
+		objects.push_back(entry);
+	}
 	return node;
 }
 }

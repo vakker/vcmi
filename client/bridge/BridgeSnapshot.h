@@ -1,6 +1,10 @@
 /*
  * BridgeSnapshot.h, part of the onemoreturn bridge for VCMI
  *
+ * A player's view of the game as JSON: what they own, the explored map, and
+ * where their heroes can go. Every function reads the game state; the caller
+ * makes sure it does not change meanwhile.
+ *
  * License: GNU General Public License v2.0 or later
  * Full text of license available in license.txt file, in main folder
  *
@@ -10,12 +14,41 @@
 #include "../../lib/callback/CCallback.h"
 #include "../../lib/json/JsonNode.h"
 
+class CCreatureSet;
+class CGObjectInstance;
+
 namespace bridge
 {
+/// A request that failed: a stable code for programs, a message for people.
+struct RequestError
+{
+	std::string code;
+	std::string message;
+};
+
+JsonNode position(const int3 & pos);
+
+/// "red", "blue", ... or "neutral".
+std::string colorName(const PlayerColor & color);
+
+/// The stacks of an army: slot, creature key, name and count.
+JsonNode army(const CCreatureSet & creatures);
+
 /// The calendar: day counts from 1, plus week, month and day of the week.
 JsonNode date(const CCallback & cb);
 
-/// What the callback's player owns: date, resources, heroes and towns.
-/// The caller makes sure the game state does not change meanwhile.
+/// One map object as the callback's player sees it.
+JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object);
+
+/// What the callback's player owns: date, resources, income, heroes, towns
+/// and other owned objects.
 JsonNode snapshot(const CCallback & cb);
+
+/// The explored map in an area: terrain rows and visitable objects.
+/// Throws RequestError on a bad area.
+JsonNode mapArea(const CCallback & cb, const JsonNode & params);
+
+/// The visitable objects one of the player's heroes can reach within some
+/// turns, nearest first. Throws RequestError on a bad hero or turn count.
+JsonNode reach(const CCallback & cb, const JsonNode & params);
 }

@@ -16,13 +16,21 @@
 #include "BridgeSnapshot.h"
 
 #include "../Client.h"
+#include "../GameInstance.h"
 
+#include "../../lib/CCreatureHandler.h"
+#include "../../lib/CSkillHandler.h"
 #include "../../lib/CThreadHelper.h"
 #include "../../lib/StartInfo.h"
+#include "../../lib/battle/BattleInfo.h"
 #include "../../lib/callback/CGameInterface.h"
 #include "../../lib/constants/NumericConstants.h"
 #include "../../lib/gameState/CGameState.h"
 #include "../../lib/json/JsonFormatException.h"
+#include "../../lib/mapObjects/CGHeroInstance.h"
+#include "../../lib/networkPacks/PacksForClient.h"
+#include "../../lib/networkPacks/PacksForClientBattle.h"
+#include "../../lib/texts/ITranslator.h"
 
 #include <boost/asio.hpp>
 #include <charconv>
@@ -31,18 +39,14 @@ namespace bridge
 {
 namespace
 {
-constexpr int PROTOCOL_VERSION = 1;
+constexpr int PROTOCOL_VERSION = 2;
 constexpr std::size_t MAX_REQUEST_BYTES = 1 << 20;
 constexpr std::size_t MAX_QUEUED_LINES = 4096;
+/// On stop, how often and how many times to check that queued lines went out.
+constexpr auto STOP_CHECK_INTERVAL = std::chrono::milliseconds(20);
+constexpr int STOP_CHECKS = 50;
 
 using boost::asio::ip::tcp;
-
-/// A request that failed: a stable code for programs, a message for people.
-struct RequestError
-{
-	std::string code;
-	std::string message;
-};
 
 /// The game this client plays, as far as the bridge needs it.
 struct Game
@@ -221,6 +225,19 @@ public:
 		socket.close(ignored);
 	}
 
+	/// Send what is queued, take nothing new, then close.
+	void closeAfterWrites()
+	{
+		closing = true;
+		if(output.empty())
+			close();
+	}
+
+	bool isOpen() const
+	{
+		return socket.is_open();
+	}
+
 private:
 	tcp::socket socket;
 	boost::asio::streambuf input{MAX_REQUEST_BYTES};
@@ -269,13 +286,6 @@ private:
 		});
 	}
 
-	void closeAfterWrites()
-	{
-		closing = true;
-		if(output.empty())
-			close();
-	}
-
 	JsonNode handle(const std::string & line)
 	{
 		JsonNode request;
@@ -320,7 +330,11 @@ private:
 		if(method == "attach")
 			return attach(params);
 		if(method == "snapshot")
-			return snapshotOfColor();
+			return withView([](const CCallback & cb) { return snapshot(cb); });
+		if(method == "map")
+			return withView([&params](const CCallback & cb) { return mapArea(cb, params); });
+		if(method == "reach")
+			return withView([&params](const CCallback & cb) { return reach(cb, params); });
 		throw RequestError{"unknown_method", "unknown method: " + method};
 	}
 
@@ -344,7 +358,8 @@ private:
 			JsonNode player;
 			player["color"].String() = playerColor.toString();
 			player["human"].Bool() = game.humans.count(playerColor) > 0;
-			player["watchable"].Bool() = game.watched.count(playerColor) > 0;			players.push_back(player);
+			player["watchable"].Bool() = game.watched.count(playerColor) > 0;
+			players.push_back(player);
 		}
 		return result;
 	}
@@ -369,7 +384,9 @@ private:
 		return result;
 	}
 
-	JsonNode snapshotOfColor()
+	/// Run read on the attached player's view, with the game state held still.
+	template<typename Read>
+	JsonNode withView(const Read & read)
 	{
 		if(!color)
 			throw RequestError{"not_attached", "call attach first"};
@@ -382,7 +399,7 @@ private:
 
 		std::shared_lock stateLock(CGameState::mutex);
 		CCallback cb(game.state, *color, game.client);
-		return snapshot(cb);
+		return read(cb);
 	}
 };
 
@@ -416,6 +433,8 @@ public:
 		return boundPort;
 	}
 
+	/// Let every connection send what is queued, then close it and the port.
+	/// A connection that does not read is closed after about a second.
 	void stop()
 	{
 		if(!thread.joinable())
@@ -426,7 +445,8 @@ public:
 			acceptor.close(ignored);
 			for(auto & weak : sessions)
 				if(auto session = weak.lock())
-					session->close();
+					session->closeAfterWrites();
+			waitForSessions(STOP_CHECKS);
 		});
 		work.reset();
 		thread.join();
@@ -448,9 +468,35 @@ private:
 	boost::asio::io_context io;
 	boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work;
 	tcp::acceptor acceptor;
+	boost::asio::steady_timer stopTimer{io};
 	uint16_t boundPort = 0;
 	std::vector<std::weak_ptr<Session>> sessions;
 	std::thread thread;
+
+	/// The io_context runs out of work, and stop() returns, once no session
+	/// is open and this timer is no longer armed.
+	void waitForSessions(int checksLeft)
+	{
+		std::erase_if(sessions, [](const auto & weak)
+		{
+			auto session = weak.lock();
+			return !session || !session->isOpen();
+		});
+		if(sessions.empty())
+			return;
+		if(checksLeft == 0)
+		{
+			for(auto & weak : sessions)
+				if(auto session = weak.lock())
+					session->close();
+			return;
+		}
+		stopTimer.expires_after(STOP_CHECK_INTERVAL);
+		stopTimer.async_wait([this, checksLeft](const boost::system::error_code &)
+		{
+			waitForSessions(checksLeft - 1);
+		});
+	}
 
 	void run()
 	{
@@ -525,8 +571,21 @@ void stop()
 		std::scoped_lock lock(serverMutex);
 		stopping = std::move(server);
 	}
-	if(stopping)
-		stopping->stop();
+	if(!stopping)
+		return;
+	bool gameOn = false;
+	{
+		std::scoped_lock lock(gameMutex);
+		gameOn = game.state != nullptr;
+	}
+	// VCMI stops the bridge before it ends the game, so say it here.
+	if(gameOn)
+	{
+		JsonNode message = event("game_ended");
+		message["reason"].String() = "client_exit";
+		stopping->broadcast(std::move(message), std::nullopt);
+	}
+	stopping->stop();
 }
 
 bool enabled()
@@ -563,27 +622,217 @@ void gameEnded()
 			return;
 		game = Game{};
 	}
-	broadcast(event("game_ended"), std::nullopt);
+	JsonNode message = event("game_ended");
+	message["reason"].String() = "ended";
+	broadcast(std::move(message), std::nullopt);
+}
+
+// The hooks below run on the network thread, the only writer of the live
+// state, so they read it without a lock. While a replay runs, the network
+// thread is held before it applies anything.
+
+namespace
+{
+/// The colours connections may watch, when the client plays the live game.
+/// Nothing when the port is closed or no game is on, and nothing during a
+/// replay, which swaps a throw-away state into the client and plays recorded
+/// packets through it on the "replay" thread: those are past turns.
+std::optional<std::set<PlayerColor>> liveWatched(CClient & client)
+{
+	if(!enabled())
+		return std::nullopt;
+	auto state = client.gameStatePtr();
+	std::scoped_lock lock(gameMutex);
+	if(!game.state || state != game.state)
+		return std::nullopt;
+	return game.watched;
+}
+
+std::string heroName(const CGHeroInstance & hero)
+{
+	return GAME->translator().translate(hero.getNameTextID());
+}
+
+std::string primarySkillName(const PrimarySkill & skill)
+{
+	if(skill == PrimarySkill::ATTACK)
+		return "attack";
+	if(skill == PrimarySkill::DEFENSE)
+		return "defense";
+	if(skill == PrimarySkill::SPELL_POWER)
+		return "spell_power";
+	if(skill == PrimarySkill::KNOWLEDGE)
+		return "knowledge";
+	return "other";
+}
+
+/// Send to the connections watching either side of a battle.
+void sendToSides(const JsonNode & message, const BattleInfo & battle, const std::set<PlayerColor> & watched)
+{
+	for(const BattleSide side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+	{
+		const PlayerColor color = battle.getSide(side).color;
+		if(watched.count(color))
+			broadcast(message, color);
+	}
+}
+
+bool watchesASide(const BattleInfo & battle, const std::set<PlayerColor> & watched)
+{
+	return watched.count(battle.getSide(BattleSide::ATTACKER).color) || watched.count(battle.getSide(BattleSide::DEFENDER).color);
+}
+
+const char * sideName(BattleSide side)
+{
+	return side == BattleSide::ATTACKER ? "attacker" : "defender";
+}
 }
 
 void turnStarted(CClient & client, const PlayerColor & color)
 {
-	if(!enabled())
+	auto watched = liveWatched(client);
+	if(!watched || !watched->count(color))
 		return;
-	auto state = client.gameStatePtr();
-	{
-		std::scoped_lock lock(gameMutex);
-		// A replay swaps a throw-away state into the client and plays recorded packs
-		// through it on the "replay" thread: those are past turns, not new ones.
-		if(state != game.state || !game.watched.count(color))
-			return;
-	}
-	// On the network thread, the only writer of the live state: no lock needed.
-	// (While a replay runs, the network thread is held before it applies anything.)
-	CCallback cb(state, color, &client);
+	CCallback cb(client.gameStatePtr(), color, &client);
 	JsonNode message = event("turn_started");
 	message["color"].String() = color.toString();
 	message["snapshot"] = snapshot(cb);
 	broadcast(std::move(message), color);
+}
+
+void heroMoved(CClient & client, const TryMoveHero & pack)
+{
+	std::string kind;
+	switch(pack.result)
+	{
+		case TryMoveHero::SUCCESS: kind = "move"; break;
+		case TryMoveHero::TELEPORTATION: kind = "teleport"; break;
+		case TryMoveHero::EMBARK: kind = "embark"; break;
+		case TryMoveHero::DISEMBARK: kind = "disembark"; break;
+		default: return; // the hero did not change tiles
+	}
+	auto watched = liveWatched(client);
+	if(!watched)
+		return;
+	const CGHeroInstance * hero = client.gameState().getHero(pack.id);
+	if(!hero || !watched->count(hero->getOwner()))
+		return;
+
+	JsonNode message = event("hero_moved");
+	message["color"].String() = hero->getOwner().toString();
+	message["hero"].Integer() = hero->id.getNum();
+	message["name"].String() = heroName(*hero);
+	// The packet holds anchor positions; the snapshot gives the visit position.
+	message["from"] = position(hero->convertToVisitablePos(pack.start));
+	message["to"] = position(hero->convertToVisitablePos(pack.end));
+	message["kind"].String() = kind;
+	message["movement"].Integer() = pack.movePoints;
+	broadcast(std::move(message), hero->getOwner());
+}
+
+void battleStarted(CClient & client, const BattleStart & pack)
+{
+	auto watched = liveWatched(client);
+	if(!watched || !pack.info || !watchesASide(*pack.info, *watched))
+		return;
+	const BattleInfo & battle = *pack.info;
+
+	JsonNode message = event("battle_started");
+	message["battle"].Integer() = pack.battleID.getNum();
+	message["position"] = position(battle.tile);
+	for(const BattleSide side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+	{
+		JsonNode & entry = message[sideName(side)];
+		entry["color"].String() = colorName(battle.getSide(side).color);
+		if(const CGHeroInstance * hero = battle.getSideHero(side))
+		{
+			entry["hero"].Integer() = hero->id.getNum();
+			entry["name"].String() = heroName(*hero);
+		}
+		if(const CArmedInstance * armedInstance = battle.getSideArmy(side))
+			entry["army"] = army(*armedInstance);
+	}
+	sendToSides(message, battle, *watched);
+}
+
+void battleEnded(CClient & client, const BattleResult & pack)
+{
+	auto watched = liveWatched(client);
+	if(!watched)
+		return;
+	const BattleInfo * battle = client.gameState().getBattle(pack.battleID);
+	if(!battle || !watchesASide(*battle, *watched))
+		return;
+
+	JsonNode message = event("battle_ended");
+	message["battle"].Integer() = pack.battleID.getNum();
+	switch(pack.result)
+	{
+		case EBattleResult::ESCAPE: message["result"].String() = "escape"; break;
+		case EBattleResult::SURRENDER: message["result"].String() = "surrender"; break;
+		default: message["result"].String() = "normal"; break;
+	}
+	if(pack.winner == BattleSide::ATTACKER || pack.winner == BattleSide::DEFENDER)
+		message["winner"].String() = sideName(pack.winner);
+	else
+		message["winner"].String() = "draw";
+
+	for(const BattleSide side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+	{
+		JsonNode & entry = message[sideName(side)];
+		entry["color"].String() = colorName(battle->getSide(side).color);
+		JsonVector & casualties = entry["casualties"].Vector();
+		for(const auto & [creatureID, count] : pack.casualties[side])
+		{
+			const CCreature * creature = creatureID.toCreature();
+			JsonNode loss;
+			loss["creature"].String() = creature->getJsonKey();
+			loss["name"].String() = creature->getNamePluralTranslated();
+			loss["count"].Integer() = count;
+			casualties.push_back(loss);
+		}
+		// Only the winner gains experience; the server fills the loser's number too, but it is never given.
+		if(side == pack.winner)
+			entry["experience"].Integer() = pack.exp[side];
+	}
+	sendToSides(message, *battle, *watched);
+}
+
+void heroLevelUp(CClient & client, const HeroLevelUp & pack)
+{
+	auto watched = liveWatched(client);
+	if(!watched || !watched->count(pack.player))
+		return;
+	const CGHeroInstance * hero = client.gameState().getHero(pack.heroId);
+	if(!hero)
+		return;
+
+	JsonNode message = event("level_up");
+	message["color"].String() = pack.player.toString();
+	message["hero"].Integer() = hero->id.getNum();
+	message["name"].String() = heroName(*hero);
+	message["level"].Integer() = hero->level;
+	message["primary"].String() = primarySkillName(pack.primskill);
+	JsonVector & offered = message["offered"].Vector();
+	for(const SecondarySkill & skill : pack.skills)
+	{
+		JsonNode entry;
+		entry["skill"].String() = skill.toSkill()->getJsonKey();
+		entry["name"].String() = skill.toSkill()->getNameTranslated();
+		entry["level"].Integer() = hero->getSecSkillLevel(skill) + 1;
+		offered.push_back(entry);
+	}
+	broadcast(std::move(message), pack.player);
+}
+
+void playerEndsGame(CClient & client, const PlayerEndsGame & pack)
+{
+	if(!liveWatched(client))
+		return;
+	// Everyone sees in the game who won and who was beaten.
+	JsonNode message = event("game_over");
+	message["color"].String() = pack.player.toString();
+	message["victory"].Bool() = pack.victoryLossCheckResult.victory();
+	broadcast(std::move(message), std::nullopt);
 }
 }

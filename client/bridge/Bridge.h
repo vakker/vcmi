@@ -2,7 +2,8 @@
  * Bridge.h, part of the onemoreturn bridge for VCMI
  *
  * A JSON Lines port on 127.0.0.1 that lets a program watch a player's game.
- * See docs/bridge-design.md in onemoreturn-homm3 for the protocol and threads.
+ * See docs/bridge-protocol.md and docs/bridge-design.md in onemoreturn-homm3
+ * for the protocol and the threads.
  *
  * License: GNU General Public License v2.0 or later
  * Full text of license available in license.txt file, in main folder
@@ -13,6 +14,11 @@
 #include "../../lib/constants/EntityIdentifiers.h"
 
 class CClient;
+struct BattleResult;
+struct BattleStart;
+struct HeroLevelUp;
+struct PlayerEndsGame;
+struct TryMoveHero;
 
 namespace bridge
 {
@@ -20,7 +26,9 @@ namespace bridge
 /// Returns the port it listens on, or 0 when it could not open one.
 uint16_t start(uint16_t port);
 
-/// Close the port and every connection. Safe to call when not started.
+/// Tell every connection the game is over if one is on, send what is queued
+/// (waiting at most a second), then close the port and every connection.
+/// Safe to call when not started.
 void stop();
 
 /// True while the port is open.
@@ -32,6 +40,24 @@ void gameStarted(CClient & client);
 /// The client calls this before it throws the game state away.
 void gameEnded();
 
-/// The client calls this on the network thread when a player's turn starts.
+// Game hooks. The client calls each on the network thread, from its packet
+// handlers, where the game state is stable.
+
+/// A player's turn starts (after the packet is applied).
 void turnStarted(CClient & client, const PlayerColor & color);
+
+/// A hero stepped (after the packet is applied).
+void heroMoved(CClient & client, const TryMoveHero & pack);
+
+/// A battle starts (before the packet is applied: the battle is in the packet).
+void battleStarted(CClient & client, const BattleStart & pack);
+
+/// A battle ends (before the packet is applied: the battle still exists).
+void battleEnded(CClient & client, const BattleResult & pack);
+
+/// A hero gained a level and its player must pick a skill (after the packet is applied).
+void heroLevelUp(CClient & client, const HeroLevelUp & pack);
+
+/// A player won or lost (before the client reacts to it).
+void playerEndsGame(CClient & client, const PlayerEndsGame & pack);
 }
