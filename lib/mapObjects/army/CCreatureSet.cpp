@@ -366,7 +366,7 @@ MetaString CCreatureSet::getRoughAmount(const SlotID & slot, int mode) const
 		if(settings["gameTweaks"]["numericCreaturesQuantities"].Bool())
 			result.appendRawString(CCreature::getQuantityRangeStringForId(quantity));
 		else
-			result.appendLocalString(EMetaText::ARRAY_TXT, (174 + mode) + 3 * static_cast<int>(quantity));
+			result.appendLocalString(EMetaText::ARRAY_TXT, (174 + mode) + 3 * (static_cast<int>(quantity) - 1)); // quantity starts at FEW = 1
 	}
 	return result;
 }
