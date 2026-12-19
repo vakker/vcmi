@@ -45,6 +45,9 @@ JsonNode army(const CCreatureSet & creatures);
 /// A price: only the resources it takes.
 JsonNode cost(const ResourceSet & amounts);
 
+/// Amounts of every standard resource, and of a mod's resources when held.
+JsonNode resourceAmounts(const ResourceSet & amounts);
+
 /// A rough strength: each creature's AI value times its count, summed. It leaves out the hero.
 si64 strength(const CCreatureSet & creatures);
 

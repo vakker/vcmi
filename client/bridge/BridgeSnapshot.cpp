@@ -28,7 +28,9 @@
 #include "../../lib/mapObjects/CGCreature.h"
 #include "../../lib/mapObjects/CGHeroInstance.h"
 #include "../../lib/mapObjects/CGTownInstance.h"
+#include "../../lib/mapObjects/CRewardableObject.h"
 #include "../../lib/mapObjects/IMarket.h"
+#include "../../lib/mapObjects/MiscObjects.h"
 #include "../../lib/mapObjects/IOwnableObject.h"
 #include "../../lib/mapObjects/army/CStackInstance.h"
 #include "../../lib/mapping/TerrainTile.h"
@@ -378,6 +380,48 @@ void seenArmy(JsonNode & node, const ArmyDescriptor & seen)
 	node["strength"].Integer() = total;
 }
 
+/// A mine's guards as its hover text shows them: a quantity range per stack, strength counted
+/// as for a monster.
+void mineGuards(JsonNode & node, const CGMine & mine)
+{
+	if(mine.stacksCount() == 0)
+		return;
+	JsonVector & guards = node["guards"].Vector();
+	for(const auto & [slot, stack] : mine.Slots())
+	{
+		const CCreature * creature = stack->getCreature();
+		const auto quantity = stack->getQuantityID();
+		JsonNode entry;
+		entry["creature"].String() = creature->getJsonKey();
+		entry["name"].String() = creature->getNamePluralTranslated();
+		entry["quantity"].String() = CCreature::getQuantityRangeStringForId(quantity);
+		entry["strength"].Integer() = static_cast<si64>(creature->getAIValue()) * CCreature::estimateCreatureCount(static_cast<ui32>(quantity));
+		guards.push_back(entry);
+	}
+}
+
+/// A guarded reward object's guards as its popup shows them: exact counts per creature, only once
+/// the player's team has scouted it and the game setting shows them.
+void bankGuards(const CCallback & cb, JsonNode & node, const CRewardableObject & bank)
+{
+	if(bank.stacksCount() == 0 || !bank.wasScouted(*cb.getPlayerID()) || !cb.getSettings().getBoolean(EGameSettings::BANKS_SHOW_GUARDS_COMPOSITION))
+		return;
+	std::map<CreatureID, int> counts;
+	for(const auto & [slot, stack] : bank.Slots())
+		counts[stack->getCreatureID()] += stack->getCount();
+	JsonVector & guards = node["guards"].Vector();
+	for(const auto & [creatureID, count] : counts)
+	{
+		const CCreature * creature = creatureID.toCreature();
+		JsonNode entry;
+		entry["creature"].String() = creature->getJsonKey();
+		entry["name"].String() = creature->getNamePluralTranslated();
+		entry["count"].Integer() = count;
+		entry["strength"].Integer() = static_cast<si64>(creature->getAIValue()) * count;
+		guards.push_back(entry);
+	}
+}
+
 /// Whether a hero can stand on the tile, by the pathfinder's rule (PathfinderUtil::evaluateAccessibility): a tile
 /// with an object to visit, unless one is visited from beside it, else a tile without an obstacle.
 bool standableTile(const CCallback & cb, const TerrainTile & tile)
@@ -601,7 +645,12 @@ private:
 /// "Crystal (57) at (18,0,0)", for messages.
 std::string named(const CCallback & cb, const CGObjectInstance & object)
 {
-	return mapObject(cb, object)["name"].String() + " (" + std::to_string(object.id.getNum()) + ") at " + where(object.visitablePos());
+	const std::string at = " (" + std::to_string(object.id.getNum()) + ") at " + where(object.visitablePos());
+	// A walk cannot pass the player's own hero; meeting it ends the walk.
+	const auto * hero = dynamic_cast<const CGHeroInstance *>(&object);
+	if(hero && hero->getOwner() == cb.getPlayerID())
+		return "your own hero " + translated(hero->getNameTextID()) + at + " (move it first)";
+	return mapObject(cb, object)["name"].String() + at;
 }
 
 /// Why no route reaches `to` from `from`, and the walls on the nearest way when there is one.
@@ -661,6 +710,11 @@ bool crossable(const CCallback & cb, const int3 & tile)
 	}
 	return true;
 }
+}
+
+JsonNode resourceAmounts(const ResourceSet & amounts)
+{
+	return resources(amounts);
 }
 
 JsonNode cost(const ResourceSet & amounts)
@@ -826,6 +880,10 @@ JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object)
 		{
 		}
 	}
+	else if(const auto * mine = dynamic_cast<const CGMine *>(&object))
+		mineGuards(node, *mine);
+	else if(const auto * bank = dynamic_cast<const CRewardableObject *>(&object))
+		bankGuards(cb, node, *bank);
 	return node;
 }
 

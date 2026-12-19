@@ -845,6 +845,48 @@ void heroMoved(CClient & client, const TryMoveHero & pack)
 	broadcast(std::move(message), hero->getOwner());
 }
 
+namespace
+{
+/// Owners before a change, from ownerChanging until ownerChanged (both on the network thread).
+std::map<ObjectInstanceID, PlayerColor> previousOwners;
+}
+
+void ownerChanging(CClient & client, const SetObjectProperty & pack)
+{
+	if(pack.what != ObjProperty::OWNER || !liveWatched(client))
+		return;
+	if(const CGObjectInstance * object = client.gameState().getObjInstance(pack.id))
+		previousOwners[pack.id] = object->getOwner();
+}
+
+void ownerChanged(CClient & client, const SetObjectProperty & pack)
+{
+	if(pack.what != ObjProperty::OWNER)
+		return;
+	const auto previous = previousOwners.find(pack.id);
+	if(previous == previousOwners.end())
+		return;
+	const PlayerColor from = previous->second;
+	previousOwners.erase(previous);
+	auto watched = liveWatched(client);
+	const CGObjectInstance * object = client.gameState().getObjInstance(pack.id);
+	if(!watched || !object || object->getOwner() == from)
+		return;
+
+	for(const PlayerColor & color : {from, object->getOwner()})
+	{
+		if(!color.isValidPlayer() || !watched->count(color))
+			continue;
+		CCallback cb(client.gameStatePtr(), color, &client);
+		JsonNode message = event("owner_changed");
+		message["color"].String() = color.toString();
+		message["object"] = mapObject(cb, *object);
+		message["from"].String() = colorName(from);
+		message["to"].String() = colorName(object->getOwner());
+		broadcast(std::move(message), color);
+	}
+}
+
 void battleStarted(CClient & client, const BattleStart & pack)
 {
 	auto watched = liveWatched(client);
@@ -896,6 +938,21 @@ void battleEnded(CClient & client, const BattleResult & pack)
 	{
 		JsonNode & entry = message[sideName(side)];
 		entry["color"].String() = colorName(battle->getSide(side).color);
+		if(const CGHeroInstance * hero = battle->getSideHero(side))
+		{
+			entry["hero"].Integer() = hero->id.getNum();
+			entry["name"].String() = heroName(*hero);
+			// A beaten hero leaves the map (both in a draw): with its army, or alone when it fled or surrendered.
+			if(side != pack.winner)
+			{
+				switch(pack.result)
+				{
+					case EBattleResult::ESCAPE: entry["hero_result"].String() = "fled"; break;
+					case EBattleResult::SURRENDER: entry["hero_result"].String() = "surrendered"; break;
+					default: entry["hero_result"].String() = "lost"; break;
+				}
+			}
+		}
 		JsonVector & casualties = entry["casualties"].Vector();
 		for(const auto & [creatureID, count] : pack.casualties[side])
 		{

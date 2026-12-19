@@ -728,6 +728,7 @@ void ApplyClientNetPackVisitor::visitInfoWindow(InfoWindow & pack)
 
 void ApplyFirstClientNetPackVisitor::visitSetObjectProperty(SetObjectProperty & pack)
 {
+	bridge::ownerChanging(cl, pack);
 	//inform all players that see this object
 	for(auto it = cl.playerint.cbegin(); it != cl.playerint.cend(); ++it)
 	{
@@ -745,6 +746,7 @@ void ApplyFirstClientNetPackVisitor::visitSetObjectProperty(SetObjectProperty & 
 
 void ApplyClientNetPackVisitor::visitSetObjectProperty(SetObjectProperty & pack)
 {
+	bridge::ownerChanged(cl, pack);
 	//inform all players that see this object
 	for(auto it = cl.playerint.cbegin(); it != cl.playerint.cend(); ++it)
 	{

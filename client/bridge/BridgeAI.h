@@ -12,6 +12,7 @@
 
 #include "BridgeSnapshot.h"
 
+#include "../../lib/ResourceSet.h"
 #include "../../lib/callback/CAdventureAI.h"
 
 class CClient;
@@ -84,6 +85,7 @@ private:
 	struct Action
 	{
 		int battlesBefore = 0;
+		ResourceSet resourcesBefore;
 	};
 
 	CClient & client;
@@ -125,7 +127,7 @@ private:
 	std::optional<std::string> failure() const;
 	/// True when the two armies may exchange stacks, by the rule of CGameHandler::isAllowedExchange.
 	bool together(const CArmedInstance * first, const CArmedInstance * second) const;
-	JsonNode outcome();
+	JsonNode outcome(const Action & action);
 	JsonNode perform(const std::function<void()> & request);
 
 	void requireTurn() const;

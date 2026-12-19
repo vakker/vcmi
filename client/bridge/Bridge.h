@@ -19,6 +19,7 @@ struct BattleResult;
 struct BattleStart;
 struct HeroLevelUp;
 struct PlayerEndsGame;
+struct SetObjectProperty;
 struct TryMoveHero;
 
 namespace bridge
@@ -61,6 +62,12 @@ void serverMessage(const std::string & text);
 
 /// A hero stepped (after the packet is applied).
 void heroMoved(CClient & client, const TryMoveHero & pack);
+
+/// An object's property changes (before the packet is applied): keeps the owner before an owner change.
+void ownerChanging(CClient & client, const SetObjectProperty & pack);
+
+/// An object's property changes (after the packet is applied): tells the old and the new owner of an owner change.
+void ownerChanged(CClient & client, const SetObjectProperty & pack);
 
 /// A battle starts (before the packet is applied: the battle is in the packet).
 void battleStarted(CClient & client, const BattleStart & pack);

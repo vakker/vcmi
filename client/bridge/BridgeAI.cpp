@@ -15,6 +15,7 @@
 #include "BridgeAI.h"
 
 #include "Bridge.h"
+#include "BridgeSnapshot.h"
 
 #include "../Client.h"
 #include "../GameInstance.h"
@@ -137,7 +138,16 @@ JsonNode current(const CCallback & view, JsonNode question)
 	if(kind == "recruitment")
 	{
 		if(const auto * dwelling = dynamic_cast<const CGDwelling *>(object(question["dwelling"])))
+		{
+			question["name"].String() = translated(dwelling->getObjectName());
 			question["creatures"] = offered(*dwelling);
+		}
+	}
+	else if(kind == "dialog")
+	{
+		// The visited object as the map shows it, such as the size of a group offering to join.
+		if(const CGObjectInstance * visited = object(question["object"]))
+			question["visited"] = mapObject(view, *visited);
 	}
 	else if(kind == "exchange" || kind == "garrison")
 	{
@@ -728,7 +738,7 @@ BridgeAI::Action BridgeAI::begin()
 	collecting = true;
 	messages.clear();
 	shown.clear();
-	return Action{battlesStarted};
+	return Action{battlesStarted, act->getResourceAmount()};
 }
 
 void BridgeAI::settle(Action & action)
@@ -807,7 +817,7 @@ bool BridgeAI::together(const CArmedInstance * first, const CArmedInstance * sec
 	return false;
 }
 
-JsonNode BridgeAI::outcome()
+JsonNode BridgeAI::outcome(const Action & action)
 {
 	std::scoped_lock lock(mx);
 	collecting = false;
@@ -816,6 +826,9 @@ JsonNode BridgeAI::outcome()
 	result["done"].Bool() = !reason;
 	if(reason)
 		result["reason"].String() = *reason;
+	const ResourceSet after = act->getResourceAmount();
+	result["resources"] = resourceAmounts(after);
+	result["change"] = cost(after - action.resourcesBefore);
 	JsonVector & open = result["queries"].Vector();
 	for(const auto & [id, question] : questions)
 		open.push_back(current(*act, question));
@@ -832,7 +845,7 @@ JsonNode BridgeAI::perform(const std::function<void()> & request)
 	Action action = begin();
 	request();
 	settle(action);
-	return outcome();
+	return outcome(action);
 }
 
 void BridgeAI::requireTurn() const
@@ -1084,7 +1097,7 @@ JsonNode BridgeAI::moveHero(const JsonNode & params)
 		}
 	}
 
-	JsonNode result = outcome();
+	JsonNode result = outcome(action);
 	// A hero that is gone after a request lost a battle or left the map: the walk happened.
 	const bool done = moved || stopped == "arrived" || (stopped == "hero_gone" && requests > 0);
 	result["done"].Bool() = done;
@@ -1339,10 +1352,24 @@ JsonNode BridgeAI::swapGarrison(const JsonNode & params)
 	const CGTownInstance * town = ownTown(params["town"]);
 	if(!town->getGarrisonHero() && !town->getVisitingHero())
 		throw notAllowed("no hero is in the town");
-	return perform([&]()
+	JsonNode result = perform([&]()
 	{
 		act->swapGarrisonHero(town);
 	});
+	// Who stands where after the swap.
+	const auto hero = [](const CGHeroInstance * each)
+	{
+		JsonNode node;
+		if(each)
+		{
+			node["hero"].Integer() = each->id.getNum();
+			node["name"].String() = heroName(*each);
+		}
+		return node;
+	};
+	result["garrison"] = hero(town->getGarrisonHero());
+	result["visiting"] = hero(town->getVisitingHero());
+	return result;
 }
 
 JsonNode BridgeAI::dismissHero(const JsonNode & params)
