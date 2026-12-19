@@ -28,7 +28,7 @@ public:
 
 	int battleGetSurrenderCost() const; //returns cost of surrendering battle, -1 if surrendering is not possible
 
-	const CGHeroInstance * battleGetMyHero() const;
+	const CGHeroInstance * battleGetMyHero() const; ///< nullptr if the player's side has no hero or the player is a spectator
 	InfoAboutHero battleGetEnemyHero() const;
 };
 
