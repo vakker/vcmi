@@ -20,6 +20,7 @@ class CGObjectInstance;
 class CGTownInstance;
 class IMarket;
 class ResourceSet;
+struct CPathsInfo;
 
 namespace bridge
 {
@@ -68,6 +69,26 @@ JsonNode snapshot(const CCallback & cb);
 JsonNode mapArea(const CCallback & cb, const JsonNode & params);
 
 /// The visitable objects one of the player's heroes can reach within some
-/// turns, nearest first. Throws RequestError on a bad hero or turn count.
+/// turns, nearest first, and the objects behind one wall (see wallsReason).
+/// Throws RequestError on a bad hero or turn count.
 JsonNode reach(const CCallback & cb, const JsonNode & params);
+
+/// A position as messages write it: (x,y,z).
+std::string where(const int3 & pos);
+
+/// Why no route reaches `to` from `from`, for a refusal: the objects that end a walk on the nearest way over the
+/// explored map, or the rock, water and unexplored tiles that wall it.
+std::string wallsReason(const CCallback & cb, const int3 & from, const int3 & to);
+
+/// The tile nearest `to` that a hero can step onto without a visit or a fight, if one is nearer than `from`.
+std::optional<int3> nearestStep(const CCallback & cb, const CPathsInfo & paths, const int3 & to, const int3 & from);
+
+/// The visible heroes of enemy players that may reach a tile on their next turn, nearest first. An estimate from
+/// what the player sees: a day's movement from the slowest creature seen, explored land at the base cost a tile or
+/// a road's cost; skills, artifacts, spells and boats are left out.
+JsonNode threats(const CCallback & cb, const int3 & tile);
+
+/// The way one of the player's heroes would walk to a tile, with where each turn ends and the threats there, or what
+/// walls it. Throws RequestError on a bad hero or tile.
+JsonNode route(const CCallback & cb, const JsonNode & params);
 }

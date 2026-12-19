@@ -89,12 +89,6 @@ ObjectInstanceID objectID(const JsonNode & id, const std::string & field)
 	return ObjectInstanceID(static_cast<int32_t>(id.Integer()));
 }
 
-/// A position as the client writes it: (x,y,z).
-std::string where(const int3 & pos)
-{
-	return "(" + std::to_string(pos.x) + "," + std::to_string(pos.y) + "," + std::to_string(pos.z) + ")";
-}
-
 /// The creatures a dwelling offers now, with their stock and price.
 JsonNode offered(const CGDwelling & dwelling)
 {
@@ -813,46 +807,6 @@ bool BridgeAI::together(const CArmedInstance * first, const CArmedInstance * sec
 	return false;
 }
 
-std::string BridgeAI::noWayReason(const int3 & to) const
-{
-	if(!act->isVisible(to))
-		return ": that tile is not explored";
-	const TerrainTile * tile = act->getTile(to);
-	if(tile && tile->blocked() && act->getVisitableObjs(to).empty())
-		return ": that tile is an obstacle with nothing to visit";
-	return ": no route over the explored map reaches it; every way there may pass an object to visit or fight first (a resource, a chest, a monster), a hero, rock or water";
-}
-
-std::optional<int3> BridgeAI::nearestStep(const CPathsInfo & paths, const int3 & to, const int3 & from) const
-{
-	std::optional<int3> best;
-	const CGPathNode * bestNode = nullptr;
-	double bestDistance = from.dist2d(to);
-	const int3 sizes = act->getMapSize();
-	for(int x = 0; x < sizes.x; ++x)
-	{
-		for(int y = 0; y < sizes.y; ++y)
-		{
-			const int3 tile(x, y, to.z);
-			const CGPathNode * node = paths.getPathInfo(tile);
-			// A plain step only: no object to visit, no fight, no boarding, no monster guarding the tile.
-			if(!node || !node->reachable() || node->action != EPathNodeAction::NORMAL || act->guardingCreaturePosition(tile) != int3(-1, -1, -1))
-				continue;
-			const double distance = tile.dist2d(to);
-			const bool nearer = distance < bestDistance;
-			const bool asNear = bestNode && distance == bestDistance
-				&& (node->turns < bestNode->turns || (node->turns == bestNode->turns && node->moveRemains > bestNode->moveRemains));
-			if(nearer || asNear)
-			{
-				best = tile;
-				bestNode = node;
-				bestDistance = distance;
-			}
-		}
-	}
-	return best;
-}
-
 JsonNode BridgeAI::outcome()
 {
 	std::scoped_lock lock(mx);
@@ -1021,10 +975,10 @@ JsonNode BridgeAI::moveHero(const JsonNode & params)
 		CGPath path;
 		if(!paths->getPath(path, to))
 		{
-			const auto nearest = nearestStep(*paths, to, hero->visitablePos());
+			const auto nearest = nearestStep(*act, *paths, to, hero->visitablePos());
 			if(!nearest)
 				throw notAllowed("hero " + std::to_string(heroID.getNum()) + " can reach no tile nearer to " + where(to) + " than " + where(hero->visitablePos())
-					+ ", where it stands: the way on may pass an object to visit or fight first (a resource, a chest, a monster), a hero, rock or water");
+					+ ", where it stands: " + wallsReason(*act, hero->visitablePos(), to));
 			toward = to;
 			to = *nearest;
 		}
@@ -1068,7 +1022,7 @@ JsonNode BridgeAI::moveHero(const JsonNode & params)
 		if(!paths->getPath(path, to) || !path.hasNextNode())
 		{
 			if(requests == 0)
-				throw notAllowed("hero " + std::to_string(heroID.getNum()) + " knows no way to " + where(to) + noWayReason(to));
+				throw notAllowed("hero " + std::to_string(heroID.getNum()) + " knows no way to " + where(to) + ": " + wallsReason(*act, hero->visitablePos(), to));
 			stopped = "blocked";
 			break;
 		}
@@ -1145,6 +1099,7 @@ JsonNode BridgeAI::moveHero(const JsonNode & params)
 	{
 		result["position"] = position(hero->visitablePos());
 		result["movement"].Integer() = hero->movementPointsRemaining();
+		result["threats"] = threats(*act, hero->visitablePos());
 	}
 	result["stopped"].String() = stopped;
 	if(toward)

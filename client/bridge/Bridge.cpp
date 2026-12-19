@@ -360,6 +360,8 @@ private:
 			return withView([&params](const CCallback & cb) { return mapArea(cb, params); });
 		if(method == "reach")
 			return withView([&params](const CCallback & cb) { return reach(cb, params); });
+		if(method == "route")
+			return withView([&params](const CCallback & cb) { return route(cb, params); });
 		if(method == "queries")
 		{
 			// bridgeAI() takes gameMutex, which withView holds while it reads.

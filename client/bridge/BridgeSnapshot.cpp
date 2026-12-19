@@ -14,7 +14,9 @@
 #include "../../lib/CPlayerState.h"
 #include "../../lib/CSkillHandler.h"
 #include "../../lib/GameLibrary.h"
+#include "../../lib/IGameSettings.h"
 #include "../../lib/ResourceSet.h"
+#include "../../lib/RoadHandler.h"
 #include "../../lib/entities/artifact/CArtifact.h"
 #include "../../lib/entities/artifact/CArtifactInstance.h"
 #include "../../lib/entities/building/CBuilding.h"
@@ -43,6 +45,7 @@ namespace
 {
 constexpr int MAX_AREA_SIDE = 72;
 constexpr int MAX_REACH_TURNS = 7;
+constexpr std::size_t MAX_BEHIND = 20;
 
 // Map and campaign texts resolve only through the client's translator.
 std::string translated(const std::string & textID)
@@ -210,11 +213,29 @@ JsonNode town(const CCallback & cb, const CGTownInstance & town)
 
 	const ResourceSet stock = cb.getResourceAmount();
 	JsonVector & canBuild = node["can_build"].Vector();
+	JsonVector & locked = node["locked"].Vector();
 	for(const auto & [id, building] : town.getTown()->buildings)
 	{
 		if(town.hasBuilt(id) || !canOrder(town, *building))
 			continue;
 		const EBuildingState state = cb.canBuildStructure(&town, id);
+		if(state == EBuildingState::PREREQUIRES || state == EBuildingState::MISSING_BASE)
+		{
+			JsonNode entry;
+			entry["building"].String() = building->getJsonKey();
+			entry["name"].String() = building->getNameTranslated();
+			entry["cost"] = cost(building->resources);
+			// The town window's text: the requirements not built yet, or the building an upgrade needs.
+			std::string needs = state == EBuildingState::MISSING_BASE
+				? town.getTown()->buildings.at(building->upgrade)->getNameTranslated()
+				: town.genBuildingRequirements(id).toString([&town](const BuildingID & each) { return town.getTown()->buildings.at(each)->getNameTranslated(); });
+			std::vector<std::string> lines;
+			boost::algorithm::split(lines, needs, boost::is_any_of("\n"));
+			std::erase_if(lines, [](std::string & line) { boost::algorithm::trim(line); return line.empty(); });
+			entry["needs"].String() = boost::algorithm::join(lines, "; ");
+			locked.push_back(entry);
+			continue;
+		}
 		if(state != EBuildingState::ALLOWED && state != EBuildingState::NO_RESOURCES)
 			continue;
 		JsonNode entry;
@@ -267,6 +288,7 @@ JsonNode town(const CCallback & cb, const CGTownInstance & town)
 	// The garrison row of the town window: the garrison hero's army when there is one (getUpperArmy).
 	node["army"] = army(*town.getUpperArmy());
 	node["strength"].Integer() = strength(*town.getUpperArmy());
+	node["threats"] = threats(cb, town.visitablePos());
 	return node;
 }
 
@@ -278,6 +300,39 @@ int clampedParam(const JsonNode & params, const std::string & key, int fallback)
 	if(!value.isNumber())
 		throw RequestError{"bad_request", key + " must be a number"};
 	return static_cast<int>(value.Integer());
+}
+
+/// The player's hero that params.hero names. Throws RequestError when it names none.
+const CGHeroInstance * ownHero(const CCallback & cb, const JsonNode & params, const std::string & method)
+{
+	if(!params["hero"].isNumber())
+		throw RequestError{"bad_request", method + " needs params.hero, a hero id from snapshot"};
+	const ObjectInstanceID heroID(static_cast<int32_t>(params["hero"].Integer()));
+	for(const CGHeroInstance * each : cb.getHeroesInfo())
+		if(each->id == heroID)
+			return each;
+	throw RequestError{"bad_hero", "no hero " + std::to_string(heroID.getNum()) + " of this player; see snapshot"};
+}
+
+/// What a hero does on arriving at the last node of a path.
+std::string actionName(EPathNodeAction action)
+{
+	switch(action)
+	{
+	case EPathNodeAction::VISIT:
+	case EPathNodeAction::BLOCKING_VISIT:
+	case EPathNodeAction::TELEPORT_BLOCKING_VISIT:
+		return "visit";
+	case EPathNodeAction::BATTLE:
+	case EPathNodeAction::TELEPORT_BATTLE:
+		return "fight";
+	case EPathNodeAction::EMBARK:
+		return "embark";
+	case EPathNodeAction::DISEMBARK:
+		return "disembark";
+	default:
+		return "normal";
+	}
 }
 
 /// One character per terrain, stable across calls: a letter from the
@@ -336,6 +391,272 @@ bool standableTile(const CCallback & cb, const TerrainTile & tile)
 		const CGObjectInstance * object = cb.tryGetObj(id);
 		// A town is blockVisit, but a hero that visits it moves onto its gate.
 		if(object && object->isBlockedVisitable() && object->ID != Obj::TOWN)
+			return false;
+	}
+	return true;
+}
+
+/// A tile a search of the explored map may cross: land that is not an obstacle.
+bool walkable(const CCallback & cb, const int3 & tile)
+{
+	if(!cb.isInTheMap(tile) || !cb.isVisible(tile))
+		return false;
+	const TerrainTile * terrain = cb.getTile(tile);
+	return terrain->entrableTerrain() && (terrain->visitable() || !terrain->blocked());
+}
+
+/// Where the pathfinder ends a path that enters the tile: an object to visit there, else a monster guarding the
+/// tile. Null for a plain tile.
+const CGObjectInstance * wallAt(const CCallback & cb, const int3 & tile)
+{
+	for(const ObjectInstanceID & id : cb.getTile(tile)->visitableObjects)
+		if(const CGObjectInstance * object = cb.tryGetObj(id))
+			return object;
+	const std::vector<const CGObjectInstance *> guards = cb.getGuardingCreatures(tile);
+	return guards.empty() ? nullptr : guards.front();
+}
+
+/// The ways from one tile over the explored land of its level, with the fewest walls (wallAt) a walk meets, then
+/// the fewest steps. Rock, water and unexplored tiles are impassable; every object counts as passable once met,
+/// as a visit or a fight may clear it.
+class Ways
+{
+public:
+	/// What a walk meets on the best way to a tile.
+	struct Way
+	{
+		std::vector<const CGObjectInstance *> walls; ///< In the order a walk meets them.
+		int steps = 0;
+	};
+
+	Ways(const CCallback & cb, const int3 & from)
+		: cb(cb)
+		, from(from)
+		, width(cb.getMapSize().x)
+		, nodes(static_cast<std::size_t>(cb.getMapSize().x * cb.getMapSize().y))
+	{
+		using Entry = std::tuple<int, int, int>;
+		std::priority_queue<Entry, std::vector<Entry>, std::greater<>> open;
+		Node & start = nodes.at(index(from));
+		start.walls = 0;
+		start.steps = 0;
+		start.wallKnown = true;
+		open.emplace(0, 0, index(from));
+		while(!open.empty())
+		{
+			const auto [walls, steps, at] = open.top();
+			open.pop();
+			const Node & node = nodes.at(at);
+			if(walls != node.walls || steps != node.steps)
+				continue;
+			for(const int3 & dir : int3::getDirs())
+			{
+				const int3 next = tileAt(at) + dir;
+				if(!walkable(cb, next))
+					continue;
+				Node & reached = nodes.at(index(next));
+				const CGObjectInstance * wall = wallOf(next);
+				const int nextWalls = walls + (wall && wall != node.wall ? 1 : 0);
+				const int nextSteps = steps + 1;
+				if(std::tie(nextWalls, nextSteps) >= std::tie(reached.walls, reached.steps))
+					continue;
+				reached.walls = nextWalls;
+				reached.steps = nextSteps;
+				reached.previous = at;
+				open.emplace(reached.walls, reached.steps, index(next));
+			}
+		}
+	}
+
+	/// The best way to stand beside `target` and then step onto it or visit it. The objects at `target` do not count.
+	std::optional<Way> wayTo(const int3 & target) const
+	{
+		if(target.z != from.z || !cb.isInTheMap(target))
+			return std::nullopt;
+		if(target == from)
+			return Way{};
+		const CGObjectInstance * guard = nullptr;
+		std::vector<const CGObjectInstance *> own;
+		if(cb.isVisible(target))
+		{
+			for(const ObjectInstanceID & id : cb.getTile(target)->visitableObjects)
+				if(const CGObjectInstance * object = cb.tryGetObj(id))
+					own.push_back(object);
+			const std::vector<const CGObjectInstance *> guards = cb.getGuardingCreatures(target);
+			if(!guards.empty())
+				guard = guards.front();
+		}
+		const auto ownObject = [&own](const CGObjectInstance * object) { return object && vstd::contains(own, object); };
+
+		int best = -1;
+		int bestWalls = std::numeric_limits<int>::max();
+		int bestSteps = std::numeric_limits<int>::max();
+		for(const int3 & dir : int3::getDirs())
+		{
+			const int3 beside = target + dir;
+			if(!cb.isInTheMap(beside))
+				continue;
+			const Node & node = nodes.at(index(beside));
+			if(node.walls == std::numeric_limits<int>::max())
+				continue;
+			const bool guarded = guard && !ownObject(guard) && guard != node.wall;
+			const int walls = node.walls + (guarded ? 1 : 0) - (ownObject(node.wall) ? 1 : 0);
+			if(std::tie(walls, node.steps) < std::tie(bestWalls, bestSteps))
+			{
+				best = index(beside);
+				bestWalls = walls;
+				bestSteps = node.steps;
+			}
+		}
+		if(best < 0)
+			return std::nullopt;
+
+		Way way;
+		way.steps = bestSteps + 1;
+		way.walls = wallsOn(best, ownObject);
+		if(guard && !ownObject(guard) && guard != nodes.at(best).wall)
+			way.walls.push_back(guard);
+		return way;
+	}
+
+	/// The way to a tile nearer `target` than the start with the fewest walls, then the nearest, then the fewest steps.
+	std::optional<Way> toward(const int3 & target) const
+	{
+		const double start = from.dist2d(target);
+		int best = -1;
+		std::tuple<int, double, int> bestKey(std::numeric_limits<int>::max(), start, 0);
+		for(int at = 0; at < static_cast<int>(nodes.size()); ++at)
+		{
+			const Node & node = nodes.at(at);
+			if(node.walls == std::numeric_limits<int>::max())
+				continue;
+			const double distance = tileAt(at).dist2d(target);
+			const std::tuple<int, double, int> key(node.walls, distance, node.steps);
+			if(distance < start && key < bestKey)
+			{
+				best = at;
+				bestKey = key;
+			}
+		}
+		if(best < 0)
+			return std::nullopt;
+		Way way;
+		way.steps = nodes.at(best).steps;
+		way.walls = wallsOn(best, [](const CGObjectInstance *) { return false; });
+		return way;
+	}
+
+private:
+	/// The walls on the way to a node, in the order a walk meets them, without those `skip` accepts.
+	std::vector<const CGObjectInstance *> wallsOn(int last, const std::function<bool(const CGObjectInstance *)> & skip) const
+	{
+		std::vector<const CGObjectInstance *> walls;
+		for(int at = last; at >= 0; at = nodes.at(at).previous)
+		{
+			const Node & node = nodes.at(at);
+			const CGObjectInstance * before = node.previous >= 0 ? nodes.at(node.previous).wall : nullptr;
+			if(node.wall && node.wall != before && !skip(node.wall))
+				walls.push_back(node.wall);
+		}
+		std::reverse(walls.begin(), walls.end());
+		return walls;
+	}
+
+	struct Node
+	{
+		int walls = std::numeric_limits<int>::max();
+		int steps = std::numeric_limits<int>::max();
+		int previous = -1;
+		const CGObjectInstance * wall = nullptr;
+		bool wallKnown = false;
+	};
+
+	int index(const int3 & tile) const
+	{
+		return tile.x + tile.y * width;
+	}
+
+	int3 tileAt(int at) const
+	{
+		return int3(at % width, at / width, from.z);
+	}
+
+	const CGObjectInstance * wallOf(const int3 & tile)
+	{
+		Node & node = nodes.at(index(tile));
+		if(!node.wallKnown)
+		{
+			node.wall = wallAt(cb, tile);
+			node.wallKnown = true;
+		}
+		return node.wall;
+	}
+
+	const CCallback & cb;
+	int3 from;
+	int width;
+	std::vector<Node> nodes;
+};
+
+/// "Crystal (57) at (18,0,0)", for messages.
+std::string named(const CCallback & cb, const CGObjectInstance & object)
+{
+	return mapObject(cb, object)["name"].String() + " (" + std::to_string(object.id.getNum()) + ") at " + where(object.visitablePos());
+}
+
+/// Why no route reaches `to` from `from`, and the walls on the nearest way when there is one.
+std::pair<std::string, std::vector<const CGObjectInstance *>> walledBy(const CCallback & cb, const int3 & from, const int3 & to)
+{
+	const auto listed = [&cb](const std::vector<const CGObjectInstance *> & walls)
+	{
+		std::string text;
+		for(std::size_t each = 0; each < walls.size() && each < 3; ++each)
+			text += (each > 0 ? ", then " : "") + named(cb, *walls[each]);
+		if(walls.size() > 3)
+			text += ", and " + std::to_string(walls.size() - 3) + " more";
+		return text + "; a walk ends at an object on the way (a visit, or a fight with a monster or hero), then it can go on";
+	};
+	if(!cb.isVisible(to))
+	{
+		const std::optional<Ways::Way> way = to.z == from.z ? Ways(cb, from).toward(to) : std::nullopt;
+		if(way && !way->walls.empty())
+			return {"that tile is not explored, and every way nearer to it over the explored map is walled by " + listed(way->walls), way->walls};
+		return {"that tile is not explored", {}};
+	}
+	if(to.z != from.z)
+		return {"that tile is on the other level of the map; a way there leads through a subterranean gate or a monolith", {}};
+	const TerrainTile * tile = cb.getTile(to);
+	if(tile->blocked() && !tile->visitable())
+		return {"that tile is an obstacle with nothing to visit", {}};
+	if(!tile->entrableTerrain())
+		return {"that tile is water or rock", {}};
+	const std::optional<Ways::Way> way = Ways(cb, from).wayTo(to);
+	if(!way)
+		return {"no way over the explored map reaches it: rock, water or unexplored tiles wall it", {}};
+	if(way->walls.empty())
+		return {"the explored map shows a way with no object on it, yet the pathfinder finds no route there", {}};
+	return {"the nearest way over the explored map is walled by " + listed(way->walls), way->walls};
+}
+
+/// The movement points an enemy walk spends from `from` to the next tile, estimated: off road the base cost, on a
+/// road the road's cost, a diagonal times the square root of two. Skills and terrain are left out.
+int walkCost(const CCallback & cb, const TerrainTile & from, const TerrainTile & to, bool diagonal)
+{
+	const int base = cb.getSettings().getInteger(EGameSettings::HEROES_MOVEMENT_COST_BASE);
+	const int cost = from.hasRoad() && to.hasRoad() ? static_cast<int>(from.getRoad()->movementCost) : base;
+	return diagonal ? static_cast<int>(cost * M_SQRT2) : cost;
+}
+
+/// A tile an enemy hero may cross in the threat estimate: explored land that is not an obstacle and holds no
+/// monster or hero.
+bool crossable(const CCallback & cb, const int3 & tile)
+{
+	if(!walkable(cb, tile))
+		return false;
+	for(const ObjectInstanceID & id : cb.getTile(tile)->visitableObjects)
+	{
+		const CGObjectInstance * object = cb.tryGetObj(id);
+		if(dynamic_cast<const CGCreature *>(object) || dynamic_cast<const CGHeroInstance *>(object))
 			return false;
 	}
 	return true;
@@ -482,7 +803,11 @@ JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object)
 		try
 		{
 			if(foreign && cb.getHeroInfo(hero, info))
+			{
 				seenArmy(node, info.army);
+				if(info.hclass)
+					node["class"].String() = info.hclass->getJsonKey();
+			}
 		}
 		catch(const std::runtime_error &) // getHeroInfo throws for a hero not visible to the player
 		{
@@ -527,7 +852,11 @@ JsonNode snapshot(const CCallback & cb)
 
 	JsonVector & heroes = node["heroes"].Vector();
 	for(const CGHeroInstance * each : cb.getHeroesInfo())
-		heroes.push_back(hero(*each));
+	{
+		JsonNode entry = hero(*each);
+		entry["threats"] = threats(cb, each->visitablePos());
+		heroes.push_back(entry);
+	}
 
 	JsonVector & towns = node["towns"].Vector();
 	const CGTownInstance * withTavern = nullptr;
@@ -636,19 +965,10 @@ JsonNode mapArea(const CCallback & cb, const JsonNode & params)
 
 JsonNode reach(const CCallback & cb, const JsonNode & params)
 {
-	if(!params["hero"].isNumber())
-		throw RequestError{"bad_request", "reach needs params.hero, a hero id from snapshot"};
+	const CGHeroInstance * hero = ownHero(cb, params, "reach");
 	const int turns = clampedParam(params, "turns", 1);
 	if(turns < 0 || turns > MAX_REACH_TURNS)
 		throw RequestError{"bad_request", "turns must be from 0 to " + std::to_string(MAX_REACH_TURNS)};
-
-	const ObjectInstanceID heroID(static_cast<int32_t>(params["hero"].Integer()));
-	const CGHeroInstance * hero = nullptr;
-	for(const CGHeroInstance * each : cb.getHeroesInfo())
-		if(each->id == heroID)
-			hero = each;
-	if(!hero)
-		throw RequestError{"bad_hero", "no hero " + std::to_string(heroID.getNum()) + " of this player; see snapshot"};
 
 	// The same pathfinder the player's clicks use: fog of war, guards, roads and boats count.
 	PathfinderCache pathfinder(&cb, PathfinderOptions(cb));
@@ -686,6 +1006,257 @@ JsonNode reach(const CCallback & cb, const JsonNode & params)
 		entry["move_left"].Integer() = each.moveLeft;
 		objects.push_back(entry);
 	}
+
+	// Objects no route reaches whose way has one wall, as near as a walk at full movement covers in the turns asked.
+	const int base = cb.getSettings().getInteger(EGameSettings::HEROES_MOVEMENT_COST_BASE);
+	const int maxSteps = hero->movementPointsLimit() / base * (turns + 1);
+	const Ways ways(cb, hero->visitablePos());
+	struct Behind
+	{
+		const CGObjectInstance * object;
+		const CGObjectInstance * wall;
+		int steps;
+	};
+	std::vector<Behind> behind;
+	for(const CGObjectInstance * object : cb.getAllVisitableObjs())
+	{
+		if(object == hero)
+			continue;
+		const CGPathNode * pathNode = paths->getPathInfo(object->visitablePos());
+		if(pathNode && pathNode->reachable())
+			continue;
+		const std::optional<Ways::Way> way = ways.wayTo(object->visitablePos());
+		if(way && way->walls.size() == 1 && way->steps <= maxSteps)
+			behind.push_back({object, way->walls.front(), way->steps});
+	}
+	std::stable_sort(behind.begin(), behind.end(), [](const Behind & a, const Behind & b) { return a.steps < b.steps; });
+	JsonVector & beyond = node["behind"].Vector();
+	for(std::size_t each = 0; each < behind.size() && each < MAX_BEHIND; ++each)
+	{
+		JsonNode entry = mapObject(cb, *behind[each].object);
+		entry["steps"].Integer() = behind[each].steps;
+		entry["wall"] = mapObject(cb, *behind[each].wall);
+		beyond.push_back(entry);
+	}
+	return node;
+}
+
+std::string where(const int3 & pos)
+{
+	return "(" + std::to_string(pos.x) + "," + std::to_string(pos.y) + "," + std::to_string(pos.z) + ")";
+}
+
+std::string wallsReason(const CCallback & cb, const int3 & from, const int3 & to)
+{
+	return walledBy(cb, from, to).first;
+}
+
+std::optional<int3> nearestStep(const CCallback & cb, const CPathsInfo & paths, const int3 & to, const int3 & from)
+{
+	std::optional<int3> best;
+	const CGPathNode * bestNode = nullptr;
+	double bestDistance = from.dist2d(to);
+	const int3 sizes = cb.getMapSize();
+	for(int x = 0; x < sizes.x; ++x)
+	{
+		for(int y = 0; y < sizes.y; ++y)
+		{
+			const int3 tile(x, y, to.z);
+			const CGPathNode * node = paths.getPathInfo(tile);
+			// A plain step only: no object to visit, no fight, no boarding, no monster guarding the tile.
+			if(!node || !node->reachable() || node->action != EPathNodeAction::NORMAL || cb.guardingCreaturePosition(tile) != int3(-1, -1, -1))
+				continue;
+			const double distance = tile.dist2d(to);
+			const bool nearer = distance < bestDistance;
+			const bool asNear = bestNode && distance == bestDistance
+				&& (node->turns < bestNode->turns || (node->turns == bestNode->turns && node->moveRemains > bestNode->moveRemains));
+			if(nearer || asNear)
+			{
+				best = tile;
+				bestNode = node;
+				bestDistance = distance;
+			}
+		}
+	}
+	return best;
+}
+
+JsonNode threats(const CCallback & cb, const int3 & tile)
+{
+	JsonNode list;
+	list.Vector();
+	if(!cb.isInTheMap(tile) || !cb.isVisible(tile))
+		return list;
+
+	struct Enemy
+	{
+		const CGHeroInstance * hero;
+		JsonNode entry;
+		int movement;
+		int cost;
+	};
+	std::vector<Enemy> enemies;
+	const PlayerColor player = *cb.getPlayerID();
+	const JsonVector & table = cb.getSettings().getValue(EGameSettings::HEROES_MOVEMENT_POINTS_LAND).Vector();
+	int farthest = 0;
+	for(const CGObjectInstance * object : cb.getAllVisitableObjs())
+	{
+		const auto * hero = dynamic_cast<const CGHeroInstance *>(object);
+		if(!hero || hero->ID != Obj::HERO || hero->visitablePos().z != tile.z || cb.getPlayerRelations(player, hero->getOwner()) != PlayerRelations::ENEMIES)
+			continue;
+		InfoAboutHero info;
+		try
+		{
+			if(!cb.getHeroInfo(hero, info))
+				continue;
+		}
+		catch(const std::runtime_error &) // getHeroInfo throws for a hero not visible to the player
+		{
+			continue;
+		}
+		// A day's movement for the slowest creature the hero is seen with, as TurnInfo reads the table.
+		std::size_t slowest = table.size() - 1;
+		for(const auto & [slot, stack] : info.army)
+			if(const CCreature * creature = stack.getCreature())
+				slowest = std::min<std::size_t>(slowest, creature->getMovementRange());
+		Enemy enemy{hero, JsonNode(), static_cast<int>(table.at(slowest).Integer()), std::numeric_limits<int>::max()};
+		enemy.entry["id"].Integer() = hero->id.getNum();
+		enemy.entry["name"].String() = translated(hero->getNameTextID());
+		enemy.entry["owner"].String() = hero->getOwner().toString();
+		if(info.hclass)
+			enemy.entry["class"].String() = info.hclass->getJsonKey();
+		JsonNode seen;
+		seenArmy(seen, info.army);
+		enemy.entry["strength"] = seen["strength"];
+		farthest = std::max(farthest, enemy.movement);
+		enemies.push_back(std::move(enemy));
+	}
+	if(enemies.empty())
+		return list;
+
+	// Movement points from each tile to `tile`, the way an enemy hero walks there.
+	const int width = cb.getMapSize().x;
+	const auto index = [width](const int3 & at) { return at.x + at.y * width; };
+	std::vector<int> cost(static_cast<std::size_t>(width * cb.getMapSize().y), std::numeric_limits<int>::max());
+	using Entry = std::pair<int, int>;
+	std::priority_queue<Entry, std::vector<Entry>, std::greater<>> open;
+	cost.at(index(tile)) = 0;
+	open.emplace(0, index(tile));
+	while(!open.empty())
+	{
+		const auto [spent, at] = open.top();
+		open.pop();
+		if(spent != cost.at(at))
+			continue;
+		if(spent > farthest)
+			break;
+		const int3 here(at % width, at / width, tile.z);
+		for(const int3 & dir : int3::getDirs())
+		{
+			const int3 next = here + dir;
+			if(!crossable(cb, next))
+				continue;
+			const int total = spent + walkCost(cb, *cb.getTile(next), *cb.getTile(here), dir.x != 0 && dir.y != 0);
+			if(total < cost.at(index(next)))
+			{
+				cost.at(index(next)) = total;
+				open.emplace(total, index(next));
+			}
+		}
+	}
+
+	for(Enemy & enemy : enemies)
+	{
+		const int3 at = enemy.hero->visitablePos();
+		for(const int3 & dir : int3::getDirs())
+		{
+			const int3 first = at + dir;
+			if(!cb.isInTheMap(first) || cost.at(index(first)) == std::numeric_limits<int>::max())
+				continue;
+			const int total = cost.at(index(first)) + walkCost(cb, *cb.getTile(at), *cb.getTile(first), dir.x != 0 && dir.y != 0);
+			enemy.cost = std::min(enemy.cost, total);
+		}
+	}
+	std::erase_if(enemies, [](const Enemy & enemy) { return enemy.cost > enemy.movement; });
+	std::stable_sort(enemies.begin(), enemies.end(), [](const Enemy & a, const Enemy & b) { return a.cost < b.cost; });
+	for(Enemy & enemy : enemies)
+	{
+		enemy.entry["movement"].Integer() = enemy.movement;
+		enemy.entry["cost"].Integer() = enemy.cost;
+		list.Vector().push_back(enemy.entry);
+	}
+	return list;
+}
+
+JsonNode route(const CCallback & cb, const JsonNode & params)
+{
+	const CGHeroInstance * hero = ownHero(cb, params, "route");
+	const JsonNode & target = params["to"];
+	if(!target["x"].isNumber() || !target["y"].isNumber() || !target["z"].isNumber())
+		throw RequestError{"bad_request", "route needs params.to, a position {x, y, z}"};
+	const int3 to(static_cast<int>(target["x"].Integer()), static_cast<int>(target["y"].Integer()), static_cast<int>(target["z"].Integer()));
+	if(!cb.isInTheMap(to))
+		throw RequestError{"bad_request", "to is outside the map"};
+
+	const int3 from = hero->visitablePos();
+	JsonNode node;
+	node["hero"].Integer() = hero->id.getNum();
+	node["from"] = position(from);
+	node["to"] = position(to);
+
+	PathfinderCache pathfinder(&cb, PathfinderOptions(cb));
+	const std::shared_ptr<const CPathsInfo> paths = pathfinder.getPathsInfo(hero);
+	CGPath path;
+	if(to == from || (paths->getPath(path, to) && path.nodes.size() > 1))
+	{
+		node["reachable"].Bool() = true;
+		JsonVector & stops = node["stops"].Vector();
+		if(to == from)
+		{
+			node["steps"].Integer() = 0;
+			node["turns"].Integer() = 0;
+			node["move_left"].Integer() = hero->movementPointsRemaining();
+			node["action"].String() = "normal";
+			JsonNode stop;
+			stop["turn"].Integer() = 0;
+			stop["position"] = position(from);
+			stop["move_left"].Integer() = hero->movementPointsRemaining();
+			stop["threats"] = threats(cb, from);
+			stops.push_back(stop);
+			return node;
+		}
+		const CGPathNode & last = path.lastNode();
+		node["steps"].Integer() = static_cast<int>(path.nodes.size()) - 1;
+		node["turns"].Integer() = last.turns;
+		node["move_left"].Integer() = last.moveRemains;
+		node["action"].String() = actionName(last.action);
+		// The nodes run from the target (first) back to the hero (last); a turn ends where the next node starts a later one.
+		for(std::size_t each = path.nodes.size(); each-- > 0;)
+		{
+			const CGPathNode & step = path.nodes[each];
+			if(each > 0 && path.nodes[each - 1].turns == step.turns)
+				continue;
+			// An object that blocks its tile is visited or fought from the node before it.
+			const bool beside = each == 0 && !standableTile(cb, *cb.getTile(step.coord));
+			const int3 standing = beside ? path.nodes[1].coord : step.coord;
+			JsonNode stop;
+			stop["turn"].Integer() = step.turns;
+			stop["position"] = position(standing);
+			stop["move_left"].Integer() = step.moveRemains;
+			stop["threats"] = threats(cb, standing);
+			stops.push_back(stop);
+		}
+		return node;
+	}
+
+	node["reachable"].Bool() = false;
+	const auto [reason, walls] = walledBy(cb, from, to);
+	node["reason"].String() = reason;
+	JsonVector & list = node["walls"].Vector();
+	for(const CGObjectInstance * wall : walls)
+		list.push_back(mapObject(cb, *wall));
+	if(const std::optional<int3> nearest = nearestStep(cb, *paths, to, from))
+		node["nearest"] = position(*nearest);
 	return node;
 }
 }
