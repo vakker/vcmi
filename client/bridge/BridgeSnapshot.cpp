@@ -33,6 +33,7 @@
 #include "../../lib/mapObjects/MiscObjects.h"
 #include "../../lib/mapObjects/IOwnableObject.h"
 #include "../../lib/mapObjects/army/CStackInstance.h"
+#include "../../lib/mapping/CMapHeader.h"
 #include "../../lib/mapping/TerrainTile.h"
 #include "../../lib/pathfinder/CGPathNode.h"
 #include "../../lib/pathfinder/PathfinderCache.h"
@@ -821,6 +822,20 @@ JsonNode date(const CCallback & cb)
 	return node;
 }
 
+// What the scenario window tells every player: the map's name and story, and how to win and lose.
+JsonNode scenario(const CCallback & cb)
+{
+	JsonNode node;
+	if(const CMapHeader * header = cb.getMapHeader())
+	{
+		node["name"].String() = translated(header->name);
+		node["description"].String() = translated(header->description);
+		node["victory"].String() = translated(header->victoryMessage);
+		node["loss"].String() = translated(header->defeatMessage);
+	}
+	return node;
+}
+
 JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object)
 {
 	JsonNode node;
@@ -893,6 +908,7 @@ JsonNode snapshot(const CCallback & cb)
 	JsonNode node;
 	node["color"].String() = color.toString();
 	node["date"] = date(cb);
+	node["scenario"] = scenario(cb);
 	node["making_turn"].Bool() = cb.isPlayerMakingTurn(color);
 	node["resources"] = resources(cb.getResourceAmount());
 
