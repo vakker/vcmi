@@ -176,6 +176,7 @@ int main(int argc, char * argv[])
 		("savefrequency", po::value<si64>(), "limit auto save creation to each N days")
 		("bridge-port", po::value<si64>(), "open the onemoreturn JSON bridge on 127.0.0.1 at this port (0 picks one); also OMT_BRIDGE_PORT")
 		("bridge-ai", po::value<std::string>(), "give these colours (such as blue,tan) to the bridge AI, played over the bridge port; also OMT_BRIDGE_AI")
+		("bridge-cheats", "let the bridge's cheat method send VCMI cheat codes for the bridge AI's colours (sandbox probes only)")
 		("bench-out", po::value<std::string>(), "onemoreturn harness: when the game ends, write statistics.csv and result.json to this folder; also OMT_BENCH_OUT")
 		("max-days", po::value<si64>(), "onemoreturn harness: end the game for every player after this day; also OMT_MAX_DAYS")
 		("seed", po::value<si64>(), "onemoreturn harness: the server seed of a new game, 0 for a random one; also OMT_SEED")
@@ -378,6 +379,7 @@ int main(int argc, char * argv[])
 				else
 					logGlobal->error("Bridge: no player colour %s in --bridge-ai", name);
 			}
+			session["bridge"]["cheats"].Bool() = vm.count("bridge-cheats") > 0;
 		}
 
 		// onemoreturn harness options, read by the server (server/omt/BenchReport)

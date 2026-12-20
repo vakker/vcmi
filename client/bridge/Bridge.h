@@ -16,6 +16,7 @@
 
 class CClient;
 struct BattleResult;
+struct BattleSpellCast;
 struct BattleStart;
 struct HeroLevelUp;
 struct PlayerEndsGame;
@@ -38,6 +39,14 @@ bool enabled();
 
 /// True when the command line gave this colour to the bridge AI and the port is open.
 bool playsColor(const PlayerColor & color);
+
+/// True when the command line allows the cheat method (vcmiclient --bridge-cheats), for sandbox probes.
+bool cheatsAllowed();
+
+/// What viewer saw of an enemy hero of this type in battle: the day of the last battle, his primary skills and
+/// mana limit then, and every spell he was seen casting. Nothing when viewer never fought him. Any thread; takes
+/// only the memory's own lock.
+std::optional<JsonNode> seenInBattleJson(const PlayerColor & viewer, const HeroTypeID & hero);
 
 /// Send an event to the connections attached to color. Any thread.
 void send(JsonNode message, const PlayerColor & color);
@@ -74,6 +83,9 @@ void battleStarted(CClient & client, const BattleStart & pack);
 
 /// A battle ends (before the packet is applied: the battle still exists).
 void battleEnded(CClient & client, const BattleResult & pack);
+
+/// A spell is cast in a battle (after the packet is applied): keeps the spells each side's hero casts.
+void battleSpellCast(CClient & client, const BattleSpellCast & pack);
 
 /// A hero gained a level and its player must pick a skill (after the packet is applied).
 void heroLevelUp(CClient & client, const HeroLevelUp & pack);

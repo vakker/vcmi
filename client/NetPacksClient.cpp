@@ -910,6 +910,7 @@ void ApplyFirstClientNetPackVisitor::visitStartAction(StartAction & pack)
 
 void ApplyClientNetPackVisitor::visitBattleSpellCast(BattleSpellCast & pack)
 {
+	bridge::battleSpellCast(cl, pack);
 	callBattleInterfaceIfPresentForBothSides(cl, pack.battleID, &IBattlePacksReceiver::battleSpellCast, pack.battleID, &pack);
 }
 

@@ -15,8 +15,10 @@
 #include "../../lib/ResourceSet.h"
 #include "../../lib/callback/CAdventureAI.h"
 
+class CArtifact;
 class CClient;
 class CGameState;
+class CSpell;
 
 namespace bridge
 {
@@ -54,6 +56,7 @@ public:
 	void showMarketWindow(const IMarket * market, const CGHeroInstance * visitor, QuestionID questionID) override;
 	void showUniversityWindow(const IMarket * market, const CGHeroInstance * visitor, QuestionID questionID) override;
 	void showTavernWindow(const CGObjectInstance * object, const CGHeroInstance * visitor, QuestionID questionID) override;
+	void showWorldViewEx(const std::vector<ObjectPosInfo> & objectPositions, bool showTerrain) override;
 	std::optional<BattleAction> makeSurrenderRetreatDecision(const BattleID & battleID, const BattleStateInfoForRetreat & battleState) override;
 
 	void heroVisit(const CGHeroInstance * visitor, const CGObjectInstance * visitedObj, bool start) override;
@@ -109,6 +112,8 @@ private:
 	bool collecting = false;
 	std::vector<std::string> messages;
 	JsonVector shown;
+	/// What a View Air or View Earth cast showed, while an action runs.
+	std::optional<JsonVector> viewed;
 
 	std::thread worker;
 	std::thread::id workerID;
@@ -146,5 +151,14 @@ private:
 	JsonNode swapGarrison(const JsonNode & params);
 	JsonNode dismissHero(const JsonNode & params);
 	JsonNode trade(const JsonNode & params);
+	JsonNode buyArtifact(const JsonNode & params);
+	JsonNode buyInTown(const CGHeroInstance * hero, const CArtifact * artifact);
+	JsonNode buyAtMarket(const CGHeroInstance * hero, const CArtifact * artifact, const JsonNode & marketParam);
+	JsonNode moveArtifact(const JsonNode & params);
+	JsonNode castSpell(const JsonNode & params);
+	/// The map position cast_spell sends for a spell (invalid for a spell without a target); throws RequestError
+	/// when the target is missing, out of sight, out of range or invalid.
+	int3 spellTarget(const CGHeroInstance * hero, const CSpell * spell, const JsonNode & params) const;
+	JsonNode cheat(const JsonNode & params);
 };
 }

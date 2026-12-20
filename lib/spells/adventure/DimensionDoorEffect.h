@@ -14,7 +14,7 @@
 
 struct TerrainTile;
 
-class DimensionDoorEffect final : public AdventureSpellRangedEffect
+class DLL_LINKAGE DimensionDoorEffect final : public AdventureSpellRangedEffect
 {
 	std::string cursor;
 	std::string cursorGuarded;

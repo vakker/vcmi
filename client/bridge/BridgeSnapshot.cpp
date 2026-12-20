@@ -8,6 +8,8 @@
 #include "StdInc.h"
 #include "BridgeSnapshot.h"
 
+#include "Bridge.h"
+
 #include "../GameInstance.h"
 
 #include "../../lib/CCreatureHandler.h"
@@ -17,6 +19,9 @@
 #include "../../lib/IGameSettings.h"
 #include "../../lib/ResourceSet.h"
 #include "../../lib/RoadHandler.h"
+#include "../../lib/bonuses/BonusSelector.h"
+#include "../../lib/entities/artifact/ArtifactUtils.h"
+#include "../../lib/entities/artifact/CArtHandler.h"
 #include "../../lib/entities/artifact/CArtifact.h"
 #include "../../lib/entities/artifact/CArtifactInstance.h"
 #include "../../lib/entities/building/CBuilding.h"
@@ -35,12 +40,18 @@
 #include "../../lib/mapObjects/army/CStackInstance.h"
 #include "../../lib/mapping/CMapHeader.h"
 #include "../../lib/mapping/TerrainTile.h"
+#include "../../lib/networkPacks/TradeItem.h"
 #include "../../lib/pathfinder/CGPathNode.h"
 #include "../../lib/pathfinder/PathfinderCache.h"
 #include "../../lib/pathfinder/PathfinderOptions.h"
 #include "../../lib/spells/CSpellHandler.h"
+#include "../../lib/spells/adventure/AdventureSpellEffect.h"
+#include "../../lib/spells/adventure/DimensionDoorEffect.h"
+#include "../../lib/spells/adventure/TownPortalEffect.h"
 #include "../../lib/texts/ITranslator.h"
 #include "../../lib/texts/MetaString.h"
+
+#include <charconv>
 
 namespace bridge
 {
@@ -49,6 +60,10 @@ namespace
 constexpr int MAX_AREA_SIDE = 72;
 constexpr int MAX_REACH_TURNS = 7;
 constexpr std::size_t MAX_BEHIND = 20;
+/// Threats list enemy heroes up to STRETCH times their army-speed estimate ("near reach"): Logistics, Boots of
+/// Speed, Equestrian's Gloves and stables add up to about half of it again.
+constexpr int STRETCH_NUMERATOR = 3;
+constexpr int STRETCH_DENOMINATOR = 2;
 
 // Map and campaign texts resolve only through the client's translator.
 std::string translated(const std::string & textID)
@@ -73,20 +88,18 @@ JsonNode resources(const ResourceSet & amounts)
 	return node;
 }
 
-JsonNode primarySkills(const CGHeroInstance & hero)
+JsonNode heroPrimarySkills(const CGHeroInstance & hero)
 {
 	JsonNode node;
-	node["attack"].Integer() = hero.getPrimSkillLevel(PrimarySkill::ATTACK);
-	node["defense"].Integer() = hero.getPrimSkillLevel(PrimarySkill::DEFENSE);
-	node["spell_power"].Integer() = hero.getPrimSkillLevel(PrimarySkill::SPELL_POWER);
-	node["knowledge"].Integer() = hero.getPrimSkillLevel(PrimarySkill::KNOWLEDGE);
+	for(const PrimarySkill & skill : PrimarySkill::ALL_SKILLS())
+		node[primarySkillName(skill)].Integer() = hero.getPrimSkillLevel(skill);
 	return node;
 }
 
-/// The hero slot's name. Not ArtifactPosition::encode: on develop it reads a
+/// The hero slots by name. Not ArtifactPosition::encode: on develop it reads a
 /// list kept in a different order (spell book first), so it names slot 0 (head)
 /// "SPELLBOOK".
-std::string slotName(const ArtifactPosition & slot)
+const std::map<ArtifactPosition, std::string> & slotNames()
 {
 	static const std::map<ArtifactPosition, std::string> names = {
 		{ArtifactPosition::HEAD, "head"},
@@ -109,20 +122,72 @@ std::string slotName(const ArtifactPosition & slot)
 		{ArtifactPosition::MACH4, "mach4"},
 		{ArtifactPosition::SPELLBOOK, "spellbook"},
 	};
-	auto found = names.find(slot);
-	return found != names.end() ? found->second : "slot" + std::to_string(slot.getNum());
+	return names;
+}
+
+/// An artifact's description without its "{Name}" title line, the spell named for a scroll.
+std::string artifactDescription(const CArtifact & type, SpellID scrollSpell = SpellID::NONE)
+{
+	std::string text = type.getDescriptionTranslated();
+	if(type.getId() == ArtifactID::SPELL_SCROLL)
+		ArtifactUtils::insertScrrollSpellName(text, scrollSpell);
+	boost::algorithm::trim(text);
+	if(!text.empty() && text.front() == '{')
+	{
+		const auto end = text.find('}');
+		if(end != std::string::npos && text.find('\n') > end)
+			text.erase(0, end + 1);
+	}
+	boost::algorithm::trim(text);
+	return text;
 }
 
 JsonNode artifact(const CArtifactInstance & instance)
 {
-	const CArtifact * type = instance.getType();
-	JsonNode node;
-	node["artifact"].String() = type->getJsonKey();
-	node["name"].String() = type->getNameTranslated();
+	JsonNode node = artifactType(*instance.getType());
+	if(instance.getType()->getId() == ArtifactID::SPELL_SCROLL)
+		node["description"].String() = artifactDescription(*instance.getType(), instance.getScrollSpellID());
 	return node;
 }
 
-JsonNode hero(const CGHeroInstance & hero)
+/// One spell the hero can cast, as his spell book lists it, with what a map spell needs.
+JsonNode spellEntry(const CCallback & cb, const CGHeroInstance & hero, const CSpell & spell)
+{
+	JsonNode entry;
+	entry["spell"].String() = spell.getJsonKey();
+	entry["name"].String() = spell.getNameTranslated();
+	entry["level"].Integer() = spell.getLevel();
+	entry["school_level"].Integer() = hero.getSpellSchoolLevel(&spell);
+	entry["cost"].Integer() = hero.getSpellCost(&spell);
+	entry["adventure"].Bool() = spell.isAdventure();
+	if(!spell.isAdventure())
+		return entry;
+	const IAdventureSpellMechanics & mechanics = spell.getAdventureMechanics();
+	const int limit = mechanics.getCastsLimit(&hero, cb.getMapSize());
+	if(limit > 0)
+		entry["casts_left"].Integer() = std::max(0, limit - mechanics.getCastsAlreadyPerformed(&hero));
+	const auto * portal = mechanics.getEffectAs<TownPortalEffect>(&hero);
+	if(const auto * ranged = mechanics.getEffectAs<AdventureSpellRangedEffect>(&hero))
+	{
+		// The client's spell book enters target selection for exactly these effects.
+		entry["target"].String() = "tile";
+		entry["range"]["x"].Integer() = ranged->getRangeX();
+		entry["range"]["y"].Integer() = ranged->getRangeY();
+	}
+	else if(portal && portal->townSelectionAllowed())
+		entry["target"].String() = "town";
+	else
+		entry["target"].String() = "none";
+	// Dimension Door needs more movement points than its requirement, Town Portal at least as many.
+	if(const auto * door = mechanics.getEffectAs<DimensionDoorEffect>(&hero))
+		entry["movement_needed"].Integer() = door->getMovementPointsRequired() + 1;
+	else if(portal)
+		entry["movement_needed"].Integer() = portal->getMovementPointsRequired();
+	entry["active"].Bool() = spellActive(hero, spell);
+	return entry;
+}
+
+JsonNode hero(const CCallback & cb, const CGHeroInstance & hero)
 {
 	JsonNode node;
 	node["id"].Integer() = hero.id.getNum();
@@ -136,7 +201,7 @@ JsonNode hero(const CGHeroInstance & hero)
 	node["mana_max"].Integer() = hero.manaLimit();
 	node["movement"].Integer() = hero.movementPointsRemaining();
 	node["movement_max"].Integer() = hero.movementPointsLimit();
-	node["primary"] = primarySkills(hero);
+	node["primary"] = heroPrimarySkills(hero);
 
 	JsonVector & secondary = node["secondary"].Vector();
 	for(const auto & [skill, level] : hero.secSkills)
@@ -162,24 +227,22 @@ JsonNode hero(const CGHeroInstance & hero)
 	}
 
 	JsonVector & backpack = node["backpack"].Vector();
-	for(const auto & info : hero.artifactsInBackpack)
-		if(const CArtifactInstance * instance = info.getArt())
-			backpack.push_back(artifact(*instance));
-
-	JsonVector & spells = node["spells"].Vector();
-	if(hero.hasSpellbook())
+	for(std::size_t index = 0; index < hero.artifactsInBackpack.size(); ++index)
 	{
-		for(const SpellID & id : hero.getSpellsInSpellbook())
+		if(const CArtifactInstance * instance = hero.artifactsInBackpack[index].getArt())
 		{
-			const CSpell * spell = id.toSpell();
-			if(!spell)
-				continue;
-			JsonNode entry;
-			entry["spell"].String() = spell->getJsonKey();
-			entry["name"].String() = spell->getNameTranslated();
-			spells.push_back(entry);
+			JsonNode entry = artifact(*instance);
+			entry["index"].Integer() = static_cast<si64>(index);
+			backpack.push_back(entry);
 		}
 	}
+
+	// What the spell book window lists: the book's spells and those of scrolls and other artifacts.
+	node["spellbook"].Bool() = hero.hasSpellbook();
+	JsonVector & spells = node["spells"].Vector();
+	for(const CSpell * spell : LIBRARY->spellh->getObjects())
+		if(spell && !spell->isCreatureAbility() && hero.canCastThisSpell(spell))
+			spells.push_back(spellEntry(cb, hero, *spell));
 
 	if(const CGTownInstance * town = hero.getVisitedTown())
 		node["town"].Integer() = town->id.getNum();
@@ -278,6 +341,7 @@ JsonNode town(const CCallback & cb, const CGTownInstance & town)
 		entry["level"].Integer() = static_cast<int>(level) + 1;
 		entry["creature"].String() = creature->getJsonKey();
 		entry["name"].String() = creature->getNamePluralTranslated();
+		entry["singular"].String() = creature->getNameSingularTranslated();
 		entry["available"].Integer() = available;
 		entry["cost"] = cost(creature->getFullRecruitCost());
 		recruits.push_back(entry);
@@ -292,6 +356,28 @@ JsonNode town(const CCallback & cb, const CGTownInstance & town)
 	node["army"] = army(*town.getUpperArmy());
 	node["strength"].Integer() = strength(*town.getUpperArmy());
 	node["threats"] = threats(cb, town.visitablePos());
+
+	// The war machines the blacksmith (or another building) sells to a hero in the town.
+	JsonVector & blacksmith = node["blacksmith"].Vector();
+	for(const CArtifact * each : LIBRARY->arth->getObjects())
+	{
+		if(!each || each->getWarMachine() == CreatureID::NONE || !town.isWarMachineAvailable(each->getId()))
+			continue;
+		JsonNode entry;
+		entry["artifact"].String() = each->getJsonKey();
+		entry["name"].String() = each->getNameTranslated();
+		entry["cost"]["gold"].Integer() = each->getPrice();
+		blacksmith.push_back(entry);
+	}
+
+	// The town window opens the Artifact Merchant only with a hero in the town.
+	if(town.allowsTrade(EMarketMode::RESOURCE_ARTIFACT))
+	{
+		if(town.getVisitingHero() || town.getGarrisonHero())
+			node["merchant"]["goods"] = artifactGoods(town);
+		else
+			node["merchant"]["needs_hero"].Bool() = true;
+	}
 	return node;
 }
 
@@ -347,11 +433,13 @@ char terrainLetter(const TerrainTile & tile)
 }
 
 /// The army of another player's hero or town as the game shows it, exact counts or quantity
-/// ranges, and its strength as in strength(), a range counted at its middle.
+/// ranges, and its strength as in strength(), a range counted at its middle. When a count is
+/// hidden (Disguise sets it to 0), counts_hidden instead of a strength that would be too low.
 void seenArmy(JsonNode & node, const ArmyDescriptor & seen)
 {
 	JsonVector & stacks = node["army"].Vector();
 	si64 total = 0;
+	bool hidden = false;
 	for(const auto & [slot, stack] : seen)
 	{
 		const CCreature * creature = stack.getCreature();
@@ -361,12 +449,12 @@ void seenArmy(JsonNode & node, const ArmyDescriptor & seen)
 		entry["slot"].Integer() = slot.getNum();
 		entry["creature"].String() = creature->getJsonKey();
 		entry["name"].String() = creature->getNamePluralTranslated();
-		if(seen.isDetailed)
+		if(seen.isDetailed && stack.getCount() > 0)
 		{
 			entry["count"].Integer() = stack.getCount();
 			total += static_cast<si64>(creature->getAIValue()) * stack.getCount();
 		}
-		else
+		else if(!seen.isDetailed)
 		{
 			// A rough count holds the quantity id; 0 means unknown.
 			const auto quantity = static_cast<CCreature::CreatureQuantityId>(stack.getCount());
@@ -375,10 +463,77 @@ void seenArmy(JsonNode & node, const ArmyDescriptor & seen)
 				entry["quantity"].String() = CCreature::getQuantityRangeStringForId(quantity);
 				total += static_cast<si64>(creature->getAIValue()) * CCreature::estimateCreatureCount(stack.getCount());
 			}
+			else
+				hidden = true;
 		}
+		else
+			hidden = true;
 		stacks.push_back(entry);
 	}
-	node["strength"].Integer() = total;
+	if(hidden)
+		node["counts_hidden"].Bool() = true;
+	else
+		node["strength"].Integer() = total;
+}
+
+/// A hero of another player whose own tile is unexplored. The map draws the explored part of his
+/// 3x2 sprite (class and flag), but hover and right-click need his tile explored, so his name,
+/// identity and army stay unknown.
+bool partlySeen(const CCallback & cb, const CGHeroInstance & hero)
+{
+	return hero.ID == Obj::HERO && hero.getOwner() != *cb.getPlayerID() && !cb.isVisible(hero.visitablePos());
+}
+
+/// What the sprite of a partly seen hero tells: "Knight-class hero", his class, flag and tile.
+void partlySeenHero(JsonNode & node, const CGHeroInstance & hero)
+{
+	node["type"].String() = hero.getTypeName();
+	node["name"].String() = hero.getHeroClass()->getNameTranslated() + "-class hero";
+	node["class"].String() = hero.getHeroClass()->getJsonKey();
+	node["position"] = position(hero.visitablePos());
+	if(hero.getOwner().isValidPlayer())
+		node["owner"].String() = hero.getOwner().toString();
+	node["seen"].String() = "partly";
+}
+
+/// The player's hero whose Visions show `target` in detail, as the right-click popup does with that hero selected.
+const CGHeroInstance * visionsViewer(const CCallback & cb, const CGObjectInstance & target, BonusSubtypeID subtype)
+{
+	for(const CGHeroInstance * each : cb.getHeroesInfo())
+		if(each->hasVisions(&target, subtype))
+			return each;
+	return nullptr;
+}
+
+/// Another player's hero as the player sees him: class, army as the game shows it (exact under
+/// Visions), the stats last seen fighting him, and his stats under Visions or in a battle against
+/// him. False when the game gives nothing; throws std::runtime_error for a hero out of sight.
+bool seenHero(const CCallback & cb, const CGHeroInstance & hero, JsonNode & node, InfoAboutHero & info)
+{
+	const PlayerColor player = *cb.getPlayerID();
+	const bool enemy = cb.getPlayerRelations(player, hero.getOwner()) == PlayerRelations::ENEMIES;
+	const CGHeroInstance * viewer = enemy ? visionsViewer(cb, hero, BonusCustomSubtype::visionsHeroes) : nullptr;
+	if(!cb.getHeroInfo(&hero, info, viewer))
+		return false;
+	seenArmy(node, info.army);
+	if(info.hclass)
+		node["class"].String() = info.hclass->getJsonKey();
+	if(!enemy)
+		return true;
+	if(std::optional<JsonNode> fought = seenInBattleJson(player, hero.getHeroTypeID()))
+		node["seen_in_battle"] = *fought;
+	if(info.details)
+	{
+		// DETAILED from the Visions viewer, INBATTLE while the player fights him (manaLimit is -1 outside battle).
+		node["details"].String() = viewer ? "visions" : "battle";
+		node["primary"] = primarySkills(info.details->primskills);
+		node["mana"].Integer() = info.details->mana;
+		if(info.details->manaLimit >= 0)
+			node["mana_max"].Integer() = info.details->manaLimit;
+		node["morale"].Integer() = info.details->morale;
+		node["luck"].Integer() = info.details->luck;
+	}
+	return true;
 }
 
 /// A mine's guards as its hover text shows them: a quantity range per stack, strength counted
@@ -718,6 +873,91 @@ JsonNode resourceAmounts(const ResourceSet & amounts)
 	return resources(amounts);
 }
 
+std::string slotName(const ArtifactPosition & slot)
+{
+	if(ArtifactUtils::isSlotBackpack(slot))
+		return "backpack:" + std::to_string(slot.getNum() - ArtifactPosition::BACKPACK_START);
+	auto found = slotNames().find(slot);
+	return found != slotNames().end() ? found->second : "slot" + std::to_string(slot.getNum());
+}
+
+std::optional<ArtifactPosition> slotByName(const std::string & name)
+{
+	for(const auto & [slot, each] : slotNames())
+		if(each == name)
+			return slot;
+	const std::string prefix = "backpack:";
+	if(name.starts_with(prefix))
+	{
+		int index = -1;
+		const char * digits = name.data() + prefix.size();
+		const auto [end, error] = std::from_chars(digits, name.data() + name.size(), index);
+		if(error == std::errc() && end == name.data() + name.size() && index >= 0)
+			return ArtifactPosition(ArtifactPosition::BACKPACK_START + index);
+	}
+	return std::nullopt;
+}
+
+JsonNode artifactType(const CArtifact & type)
+{
+	JsonNode node;
+	node["artifact"].String() = type.getJsonKey();
+	node["name"].String() = type.getNameTranslated();
+	JsonVector & slots = node["slots"].Vector();
+	const auto & possible = type.getPossibleSlots();
+	if(const auto onHero = possible.find(ArtBearer::HERO); onHero != possible.end())
+		for(const ArtifactPosition & slot : onHero->second)
+			slots.push_back(JsonNode(slotName(slot)));
+	const std::string text = artifactDescription(type);
+	if(!text.empty())
+		node["description"].String() = text;
+	return node;
+}
+
+JsonNode heroDetails(const CCallback & cb, const CGHeroInstance & each)
+{
+	return hero(cb, each);
+}
+
+std::optional<int> artifactPrice(const IMarket & market, const ArtifactID & artifact)
+{
+	int gold = 0;
+	int count = 0;
+	if(!market.getOffer(GameResID::GOLD, artifact.getNum(), gold, count, EMarketMode::RESOURCE_ARTIFACT) || count < 1)
+		return std::nullopt;
+	return gold;
+}
+
+JsonNode artifactGoods(const IMarket & market)
+{
+	JsonNode goods;
+	goods.Vector();
+	for(const TradeItemBuy & item : market.availableItemsIds(EMarketMode::RESOURCE_ARTIFACT))
+	{
+		// A sold-out place holds ArtifactID::NONE.
+		const ArtifactID id = item.as<ArtifactID>();
+		const CArtifact * type = id.hasValue() ? id.toArtifact() : nullptr;
+		const std::optional<int> price = type ? artifactPrice(market, id) : std::nullopt;
+		if(!price)
+			continue;
+		JsonNode entry = artifactType(*type);
+		entry["cost"]["gold"].Integer() = *price;
+		goods.Vector().push_back(entry);
+	}
+	return goods;
+}
+
+bool spellActive(const CGHeroInstance & hero, const CSpell & spell)
+{
+	const auto mastery = static_cast<MasteryLevel::Type>(hero.getSpellSchoolLevel(&spell));
+	const auto selector = Selector::source(BonusSource::SPELL_EFFECT, BonusSourceID(spell.getId())).And(Selector::type()(BonusType::SPELL_CAST_COUNTER).Not());
+	return std::ranges::any_of(*hero.getBonuses(selector), [mastery](const auto & bonus)
+	{
+		const auto level = bonus->sid.template as<SpellWithMasteryID>().getMastery();
+		return level != MasteryLevel::ANY && level >= mastery;
+	});
+}
+
 JsonNode cost(const ResourceSet & amounts)
 {
 	JsonNode node;
@@ -771,6 +1011,15 @@ JsonNode position(const int3 & pos)
 std::string colorName(const PlayerColor & color)
 {
 	return color.isValidPlayer() ? color.toString() : "neutral";
+}
+
+JsonNode primarySkills(const std::vector<si32> & levels)
+{
+	JsonNode node;
+	for(const PrimarySkill & skill : PrimarySkill::ALL_SKILLS())
+		if(skill.getNum() < static_cast<int>(levels.size()))
+			node[primarySkillName(skill)].Integer() = levels.at(skill.getNum());
+	return node;
 }
 
 std::string primarySkillName(const PrimarySkill & skill)
@@ -839,9 +1088,18 @@ JsonNode scenario(const CCallback & cb)
 JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object)
 {
 	JsonNode node;
+	const auto * hero = dynamic_cast<const CGHeroInstance *>(&object);
+	// No hover text, id, hero key or subtype for him: each would name the hero.
+	if(hero && partlySeen(cb, *hero))
+	{
+		partlySeenHero(node, *hero);
+		return node;
+	}
 	node["id"].Integer() = object.id.getNum();
 	node["type"].String() = object.getTypeName();
-	node["subtype"].String() = object.getSubtypeName();
+	// A prison's subtype is the hero inside, which its popup does not show.
+	if(object.ID != Obj::PRISON)
+		node["subtype"].String() = object.getSubtypeName();
 	// What the player reads when hovering over the object, its lines joined on one line.
 	const std::string hover = translated(object.getHoverText(*cb.getPlayerID()));
 	std::vector<std::string> lines;
@@ -863,23 +1121,30 @@ JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object)
 			const auto quantity = monster->Slots().begin()->second->getQuantityID();
 			node["quantity"].String() = CCreature::getQuantityRangeStringForId(quantity);
 			node["strength"].Integer() = static_cast<si64>(monster->getCreature()->getAIValue()) * CCreature::estimateCreatureCount(static_cast<ui32>(quantity));
+			// Under Visions the hover text gives the exact count.
+			if(const CGHeroInstance * viewer = visionsViewer(cb, *monster, BonusCustomSubtype::visionsMonsters))
+			{
+				const int count = monster->Slots().begin()->second->getCount();
+				node["name"].String() = translated(monster->getHoverText(viewer));
+				node["count"].Integer() = count;
+				node["strength"].Integer() = static_cast<si64>(monster->getCreature()->getAIValue()) * count;
+				node["details"].String() = "visions";
+			}
 		}
 	}
-	else if(const auto * hero = dynamic_cast<const CGHeroInstance *>(&object))
+	else if(hero)
 	{
-		node["hero"].String() = hero->getHeroTypeID().toHeroType()->getJsonKey();
+		if(hero->ID == Obj::HERO)
+			node["hero"].String() = hero->getHeroTypeID().toHeroType()->getJsonKey();
 		InfoAboutHero info;
 		try
 		{
-			if(foreign && cb.getHeroInfo(hero, info))
-			{
-				seenArmy(node, info.army);
-				if(info.hclass)
-					node["class"].String() = info.hclass->getJsonKey();
-			}
+			if(foreign && hero->ID == Obj::HERO)
+				seenHero(cb, *hero, node, info);
 		}
-		catch(const std::runtime_error &) // getHeroInfo throws for a hero not visible to the player
+		catch(const std::runtime_error & e) // getHeroInfo throws for a hero whose tile the player has not explored
 		{
+			logGlobal->warn("Bridge: no info on hero %d at %s: %s", hero->id.getNum(), hero->visitablePos().toString(), e.what());
 		}
 	}
 	else if(const auto * town = dynamic_cast<const CGTownInstance *>(&object))
@@ -898,6 +1163,26 @@ JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object)
 		catch(const std::runtime_error &) // getTownInfo throws for a town not visible to the player
 		{
 		}
+	}
+	else if(const auto * market = dynamic_cast<const IMarket *>(&object); market && market->allowsTrade(EMarketMode::RESOURCE_ARTIFACT))
+	{
+		// A Black Market's popup lists its goods, without prices, once the player's team has scouted it.
+		const TeamState * team = cb.getPlayerTeam(*cb.getPlayerID());
+		if(team && team->scoutedObjects.count(object.id))
+		{
+			JsonVector & goods = node["goods"].Vector();
+			// Kept in a local: a range-for over a temporary's Vector() reads freed memory.
+			const JsonNode offered = artifactGoods(*market);
+			for(const JsonNode & each : offered.Vector())
+			{
+				JsonNode entry;
+				entry["artifact"] = each["artifact"];
+				entry["name"] = each["name"];
+				goods.push_back(entry);
+			}
+		}
+		else
+			node["goods_known"].Bool() = false;
 	}
 	else if(const auto * mine = dynamic_cast<const CGMine *>(&object))
 		mineGuards(node, *mine);
@@ -931,7 +1216,7 @@ JsonNode snapshot(const CCallback & cb)
 	JsonVector & heroes = node["heroes"].Vector();
 	for(const CGHeroInstance * each : cb.getHeroesInfo())
 	{
-		JsonNode entry = hero(*each);
+		JsonNode entry = hero(cb, *each);
 		entry["threats"] = threats(cb, each->visitablePos());
 		heroes.push_back(entry);
 	}
@@ -1171,6 +1456,7 @@ JsonNode threats(const CCallback & cb, const int3 & tile)
 		const CGHeroInstance * hero;
 		JsonNode entry;
 		int movement;
+		int movementMax;
 		int cost;
 	};
 	std::vector<Enemy> enemies;
@@ -1182,31 +1468,40 @@ JsonNode threats(const CCallback & cb, const int3 & tile)
 		const auto * hero = dynamic_cast<const CGHeroInstance *>(object);
 		if(!hero || hero->ID != Obj::HERO || hero->visitablePos().z != tile.z || cb.getPlayerRelations(player, hero->getOwner()) != PlayerRelations::ENEMIES)
 			continue;
-		InfoAboutHero info;
-		try
-		{
-			if(!cb.getHeroInfo(hero, info))
-				continue;
-		}
-		catch(const std::runtime_error &) // getHeroInfo throws for a hero not visible to the player
-		{
-			continue;
-		}
-		// A day's movement for the slowest creature the hero is seen with, as TurnInfo reads the table.
+		// A day's movement for the slowest creature the hero is seen with, as TurnInfo reads the table;
+		// the table's top value when his army is unknown.
 		std::size_t slowest = table.size() - 1;
-		for(const auto & [slot, stack] : info.army)
-			if(const CCreature * creature = stack.getCreature())
-				slowest = std::min<std::size_t>(slowest, creature->getMovementRange());
-		Enemy enemy{hero, JsonNode(), static_cast<int>(table.at(slowest).Integer()), std::numeric_limits<int>::max()};
-		enemy.entry["id"].Integer() = hero->id.getNum();
-		enemy.entry["name"].String() = translated(hero->getNameTextID());
-		enemy.entry["owner"].String() = hero->getOwner().toString();
-		if(info.hclass)
-			enemy.entry["class"].String() = info.hclass->getJsonKey();
-		JsonNode seen;
-		seenArmy(seen, info.army);
-		enemy.entry["strength"] = seen["strength"];
-		farthest = std::max(farthest, enemy.movement);
+		JsonNode entry;
+		if(partlySeen(cb, *hero))
+			partlySeenHero(entry, *hero);
+		else
+		{
+			JsonNode seen;
+			InfoAboutHero info;
+			try
+			{
+				if(!seenHero(cb, *hero, seen, info))
+					continue;
+			}
+			catch(const std::runtime_error & e) // getHeroInfo throws for a hero whose tile the player has not explored
+			{
+				logGlobal->warn("Bridge: threats leave out hero %d at %s: %s", hero->id.getNum(), hero->visitablePos().toString(), e.what());
+				continue;
+			}
+			for(const auto & [slot, stack] : info.army)
+				if(const CCreature * creature = stack.getCreature())
+					slowest = std::min<std::size_t>(slowest, creature->getMovementRange());
+			entry["id"].Integer() = hero->id.getNum();
+			entry["name"].String() = translated(hero->getNameTextID());
+			entry["owner"].String() = hero->getOwner().toString();
+			entry["position"] = position(hero->visitablePos());
+			for(const std::string key : {"class", "strength", "counts_hidden", "seen_in_battle", "details", "primary", "mana", "mana_max", "morale", "luck"})
+				if(seen.Struct().count(key))
+					entry[key] = seen[key];
+		}
+		const int movement = static_cast<int>(table.at(slowest).Integer());
+		Enemy enemy{hero, std::move(entry), movement, movement * STRETCH_NUMERATOR / STRETCH_DENOMINATOR, std::numeric_limits<int>::max()};
+		farthest = std::max(farthest, enemy.movementMax);
 		enemies.push_back(std::move(enemy));
 	}
 	if(enemies.empty())
@@ -1243,6 +1538,7 @@ JsonNode threats(const CCallback & cb, const int3 & tile)
 		}
 	}
 
+	const int base = cb.getSettings().getInteger(EGameSettings::HEROES_MOVEMENT_COST_BASE);
 	for(Enemy & enemy : enemies)
 	{
 		const int3 at = enemy.hero->visitablePos();
@@ -1251,15 +1547,24 @@ JsonNode threats(const CCallback & cb, const int3 & tile)
 			const int3 first = at + dir;
 			if(!cb.isInTheMap(first) || cost.at(index(first)) == std::numeric_limits<int>::max())
 				continue;
-			const int total = cost.at(index(first)) + walkCost(cb, *cb.getTile(at), *cb.getTile(first), dir.x != 0 && dir.y != 0);
-			enemy.cost = std::min(enemy.cost, total);
+			// A partly seen hero stands on an unexplored tile, which getTile refuses: its first step costs the base.
+			const bool diagonal = dir.x != 0 && dir.y != 0;
+			const int step = cb.isVisible(at)
+				? walkCost(cb, *cb.getTile(at), *cb.getTile(first), diagonal)
+				: (diagonal ? static_cast<int>(base * M_SQRT2) : base);
+			enemy.cost = std::min(enemy.cost, cost.at(index(first)) + step);
 		}
 	}
-	std::erase_if(enemies, [](const Enemy & enemy) { return enemy.cost > enemy.movement; });
-	std::stable_sort(enemies.begin(), enemies.end(), [](const Enemy & a, const Enemy & b) { return a.cost < b.cost; });
+	std::erase_if(enemies, [](const Enemy & enemy) { return enemy.cost > enemy.movementMax; });
+	// In reach (within the army-speed estimate) before near reach, then the nearest first.
+	std::stable_sort(enemies.begin(), enemies.end(), [](const Enemy & a, const Enemy & b)
+	{
+		return std::make_tuple(a.cost > a.movement, a.cost) < std::make_tuple(b.cost > b.movement, b.cost);
+	});
 	for(Enemy & enemy : enemies)
 	{
 		enemy.entry["movement"].Integer() = enemy.movement;
+		enemy.entry["movement_max"].Integer() = enemy.movementMax;
 		enemy.entry["cost"].Integer() = enemy.cost;
 		list.Vector().push_back(enemy.entry);
 	}

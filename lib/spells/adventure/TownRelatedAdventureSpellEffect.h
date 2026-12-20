@@ -21,7 +21,7 @@ namespace spells
 {
 namespace adventure
 {	
-class TownRelatedAdventureSpellEffect : public IAdventureSpellEffect
+class DLL_LINKAGE TownRelatedAdventureSpellEffect : public IAdventureSpellEffect
 {
 protected:
 	const CSpell * owner;

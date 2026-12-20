@@ -30,7 +30,10 @@
 #include "../../lib/UnlockGuard.h"
 #include "../../lib/battle/BattleAction.h"
 #include "../../lib/callback/CCallback.h"
+#include "../../lib/entities/artifact/ArtifactUtils.h"
+#include "../../lib/entities/artifact/CArtHandler.h"
 #include "../../lib/entities/artifact/CArtifact.h"
+#include "../../lib/entities/artifact/CArtifactInstance.h"
 #include "../../lib/entities/building/CBuilding.h"
 #include "../../lib/entities/faction/CTown.h"
 #include "../../lib/entities/hero/CHero.h"
@@ -50,7 +53,13 @@
 #include "../../lib/pathfinder/CGPathNode.h"
 #include "../../lib/pathfinder/PathfinderCache.h"
 #include "../../lib/pathfinder/PathfinderOptions.h"
+#include "../../lib/networkPacks/ArtifactLocation.h"
 #include "../../lib/spells/CSpellHandler.h"
+#include "../../lib/spells/Problem.h"
+#include "../../lib/spells/adventure/AdventureSpellEffect.h"
+#include "../../lib/spells/adventure/DimensionDoorEffect.h"
+#include "../../lib/spells/adventure/SummonBoatEffect.h"
+#include "../../lib/spells/adventure/TownPortalEffect.h"
 #include "../../lib/texts/ITranslator.h"
 #include "../../lib/texts/MetaString.h"
 
@@ -83,6 +92,43 @@ std::string translated(const MetaString & text)
 	return text.toString(&GAME->translator());
 }
 
+/// A name as requests may write it: lower case, without spaces.
+std::string normalised(const std::string & text)
+{
+	std::string out;
+	for(const char c : text)
+		if(!std::isspace(static_cast<unsigned char>(c)))
+			out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	return out;
+}
+
+/// A key without its mod scope: "wyvernMonarch" for "core:wyvernMonarch".
+std::string unscoped(const std::string & key)
+{
+	const auto colon = key.rfind(':');
+	return colon == std::string::npos ? key : key.substr(colon + 1);
+}
+
+/// The candidate that `wanted` names. Every candidate's first name is tried, then every candidate's second, and so
+/// on (key, key without scope, then names), ignoring case and spaces.
+template<typename Item>
+std::optional<Item> byName(const std::string & wanted, const std::vector<Item> & candidates, const std::function<std::vector<std::string>(const Item &)> & names)
+{
+	const std::string target = normalised(wanted);
+	std::vector<std::vector<std::string>> all;
+	std::size_t ranks = 0;
+	for(const Item & each : candidates)
+	{
+		all.push_back(names(each));
+		ranks = std::max(ranks, all.back().size());
+	}
+	for(std::size_t rank = 0; rank < ranks; ++rank)
+		for(std::size_t each = 0; each < candidates.size(); ++each)
+			if(rank < all[each].size() && normalised(all[each][rank]) == target)
+				return candidates[each];
+	return std::nullopt;
+}
+
 ObjectInstanceID objectID(const JsonNode & id, const std::string & field)
 {
 	if(!id.isNumber())
@@ -103,6 +149,7 @@ JsonNode offered(const CGDwelling & dwelling)
 			JsonNode entry;
 			entry["creature"].String() = creature->getJsonKey();
 			entry["name"].String() = creature->getNamePluralTranslated();
+			entry["singular"].String() = creature->getNameSingularTranslated();
 			entry["available"].Integer() = available;
 			entry["cost"] = cost(creature->getFullRecruitCost());
 			list.Vector().push_back(entry);
@@ -169,6 +216,9 @@ JsonNode current(const CCallback & view, JsonNode question)
 		const auto * market = dynamic_cast<const IMarket *>(object(question["market"]));
 		if(market && market->allowsTrade(EMarketMode::RESOURCE_RESOURCE))
 			question["rates"] = marketRates(*market);
+		// The Black Market's window: what it sells and at what price.
+		if(market && market->allowsTrade(EMarketMode::RESOURCE_ARTIFACT))
+			question["goods"] = artifactGoods(*market);
 	}
 	return question;
 }
@@ -292,6 +342,119 @@ JsonNode component(const Component & each)
 std::string heroName(const CGHeroInstance & hero)
 {
 	return translated(hero.getNameTextID());
+}
+
+/// A number as the game's windows write gold: "2,500".
+std::string thousands(si64 value)
+{
+	std::string digits = std::to_string(value < 0 ? -value : value);
+	for(auto at = static_cast<std::ptrdiff_t>(digits.size()) - 3; at > 0; at -= 3)
+		digits.insert(static_cast<std::size_t>(at), ",");
+	return (value < 0 ? "-" : "") + digits;
+}
+
+/// A town's, a hero's or another object's name, as its window titles it.
+std::string objectName(const CGObjectInstance & object)
+{
+	if(const auto * town = dynamic_cast<const CGTownInstance *>(&object))
+		return translated(town->getNameTextID());
+	if(const auto * hero = dynamic_cast<const CGHeroInstance *>(&object))
+		return heroName(*hero);
+	return translated(object.getObjectName());
+}
+
+/// The artifact type a request names: its key, its key without scope, or its name; "spellbook" for the spell book.
+const CArtifact * artifactNamed(const std::string & wanted)
+{
+	if(normalised(wanted) == "spellbook")
+		return ArtifactID(ArtifactID::SPELLBOOK).toArtifact();
+	std::vector<const CArtifact *> all;
+	for(const CArtifact * each : LIBRARY->arth->getObjects())
+		if(each)
+			all.push_back(each);
+	const auto found = byName<const CArtifact *>(wanted, all, [](const CArtifact * const & each)
+	{
+		return std::vector<std::string>{each->getJsonKey(), unscoped(each->getJsonKey()), each->getNameTranslated()};
+	});
+	return found.value_or(nullptr);
+}
+
+/// The spell a request names: its key, its key without scope, or its name.
+const CSpell * spellNamed(const std::string & wanted)
+{
+	std::vector<const CSpell *> all;
+	for(const CSpell * each : LIBRARY->spellh->getObjects())
+		if(each && !each->isCreatureAbility())
+			all.push_back(each);
+	const auto found = byName<const CSpell *>(wanted, all, [](const CSpell * const & each)
+	{
+		return std::vector<std::string>{each->getJsonKey(), unscoped(each->getJsonKey()), each->getNameTranslated()};
+	});
+	return found.value_or(nullptr);
+}
+
+/// What the game's spell checks said, or the fallback when they said nothing.
+std::string problemText(const spells::detail::ProblemImpl & problem, const std::string & fallback)
+{
+	std::vector<std::string> texts;
+	problem.getAll(texts);
+	return texts.empty() ? fallback : boost::algorithm::join(texts, " ");
+}
+
+/// A skill level's name: none, basic, advanced, expert.
+std::string masteryName(int level)
+{
+	static const std::array<std::string, 4> names = {"none", "basic", "advanced", "expert"};
+	return names.at(std::clamp(level, 0, 3));
+}
+
+/// A hero's artifacts for an error text: "worn: feet Boots of Speed, ...; backpack: 0 Ring of Vitality, ...".
+std::string artifactsText(const CGHeroInstance & hero)
+{
+	std::vector<std::string> worn;
+	for(const auto & [slot, info] : hero.artifactsWorn)
+		if(info.getArt() && !info.locked && !vstd::contains(ArtifactUtils::unmovableSlots(), slot))
+			worn.push_back(slotName(slot) + " " + info.getArt()->getType()->getNameTranslated());
+	std::vector<std::string> backpack;
+	for(std::size_t index = 0; index < hero.artifactsInBackpack.size(); ++index)
+		if(const CArtifactInstance * instance = hero.artifactsInBackpack[index].getArt())
+			backpack.push_back(std::to_string(index) + " " + instance->getType()->getNameTranslated());
+	return "worn: " + (worn.empty() ? std::string("nothing") : boost::algorithm::join(worn, ", "))
+		+ "; backpack: " + (backpack.empty() ? std::string("empty") : boost::algorithm::join(backpack, ", "));
+}
+
+/// Where a hero carries an artifact instance now: its worn slot or its backpack place.
+std::optional<ArtifactPosition> artifactSlot(const CGHeroInstance & hero, const ArtifactInstanceID & id)
+{
+	for(const auto & [slot, info] : hero.artifactsWorn)
+		if(info.getArt() && !info.locked && info.getArt()->getId() == id)
+			return slot;
+	for(std::size_t index = 0; index < hero.artifactsInBackpack.size(); ++index)
+		if(const CArtifactInstance * instance = hero.artifactsInBackpack[index].getArt(); instance && instance->getId() == id)
+			return ArtifactPosition(ArtifactPosition::BACKPACK_START + static_cast<int>(index));
+	return std::nullopt;
+}
+
+/// The artifact instances a hero carries, worn or in the backpack.
+std::set<ArtifactInstanceID> artifactIds(const CGHeroInstance & hero)
+{
+	std::set<ArtifactInstanceID> ids;
+	for(const auto & [slot, info] : hero.artifactsWorn)
+		if(info.getArt() && !info.locked)
+			ids.insert(info.getArt()->getId());
+	for(const auto & info : hero.artifactsInBackpack)
+		if(info.getArt())
+			ids.insert(info.getArt()->getId());
+	return ids;
+}
+
+/// A spell as results list it: key and name.
+JsonNode spellJson(const SpellID & id)
+{
+	JsonNode entry;
+	entry["spell"].String() = id.toSpell()->getJsonKey();
+	entry["name"].String() = id.toSpell()->getNameTranslated();
+	return entry;
 }
 
 bool isQuestion(QuestionID questionID)
@@ -559,6 +722,44 @@ void BridgeAI::showTavernWindow(const CGObjectInstance * object, const CGHeroIns
 	ask(questionID, std::move(question));
 }
 
+void BridgeAI::showWorldViewEx(const std::vector<ObjectPosInfo> & objectPositions, bool showTerrain)
+{
+	if(!live())
+		return;
+	// The world view screen draws an icon per kind and flag (MapRendererWorldViewContext::selectOverlayImageForObject):
+	// it shows which resource a mine or a pile holds, but not which artifact lies there or which hero stands there.
+	JsonVector list;
+	for(const ObjectPosInfo & each : objectPositions)
+	{
+		JsonNode entry;
+		if(each.id == Obj::ARTIFACT)
+			entry["type"].String() = "artifact";
+		else if(each.id == Obj::HERO)
+			entry["type"].String() = "hero";
+		else if(each.id == Obj::TOWN)
+			entry["type"].String() = "town";
+		else if(each.id == Obj::MINE || each.id == Obj::RESOURCE)
+		{
+			entry["type"].String() = each.id == Obj::MINE ? "mine" : "resource";
+			if(each.subId >= GameResID::WOOD && each.subId < GameResID::COUNT)
+				entry["resource"].String() = GameResID::encode(each.subId);
+		}
+		else if(each.id == Obj::MONOLITH_ONE_WAY_ENTRANCE || each.id == Obj::MONOLITH_ONE_WAY_EXIT || each.id == Obj::MONOLITH_TWO_WAY)
+			entry["type"].String() = "monolith";
+		else if(each.id == Obj::SUBTERRANEAN_GATE)
+			entry["type"].String() = "subterranean_gate";
+		else
+			continue;
+		entry["position"] = position(each.pos);
+		if(each.owner.isValidPlayer())
+			entry["owner"].String() = each.owner.toString();
+		list.push_back(entry);
+	}
+	std::scoped_lock lock(mx);
+	if(collecting)
+		viewed = std::move(list);
+}
+
 std::optional<BattleAction> BridgeAI::makeSurrenderRetreatDecision(const BattleID & battleID, const BattleStateInfoForRetreat & battleState)
 {
 	return std::nullopt;
@@ -705,6 +906,8 @@ JsonNode BridgeAI::run(const std::string & method, const JsonNode & params)
 {
 	if(method == "answer")
 		return answer(params);
+	if(method == "cheat")
+		return cheat(params);
 
 	requireTurn();
 	if(method == "move_hero")
@@ -727,6 +930,12 @@ JsonNode BridgeAI::run(const std::string & method, const JsonNode & params)
 		return dismissHero(params);
 	if(method == "trade")
 		return trade(params);
+	if(method == "buy_artifact")
+		return buyArtifact(params);
+	if(method == "move_artifact")
+		return moveArtifact(params);
+	if(method == "cast_spell")
+		return castSpell(params);
 	throw RequestError{"unknown_method", "unknown method: " + method};
 }
 
@@ -738,6 +947,7 @@ BridgeAI::Action BridgeAI::begin()
 	collecting = true;
 	messages.clear();
 	shown.clear();
+	viewed.reset();
 	return Action{battlesStarted, act->getResourceAmount()};
 }
 
@@ -1163,33 +1373,31 @@ JsonNode BridgeAI::recruit(const JsonNode & params)
 	if(!dwelling)
 		throw RequestError{"bad_object", "object " + std::to_string(fromID.getNum()) + " is not a town or dwelling the player sees"};
 	if(!params["creature"].isString())
-		throw badRequest("recruit needs params.creature, a creature key");
-	const std::string & key = params["creature"].String();
+		throw badRequest("recruit needs params.creature, a creature key or name (singular or plural)");
 	if(!params["count"].isNumber() || params["count"].Integer() < 1)
 		throw badRequest("count must be at least 1");
 	const auto count = static_cast<ui32>(params["count"].Integer());
 
-	std::optional<CreatureID> creatureID;
-	ui32 available = 0;
+	// Every creature the dwelling offers, base creatures too, which a town's recruits leave out.
+	std::vector<std::pair<CreatureID, ui32>> forHire;
 	for(const auto & [amount, creatures] : dwelling->creatures)
-	{
 		for(const CreatureID & each : creatures)
-		{
-			if(each.toCreature()->getJsonKey() == key)
-			{
-				creatureID = each;
-				available = amount;
-			}
-		}
-	}
-	if(!creatureID)
+			forHire.emplace_back(each, amount);
+	const auto found = byName<std::pair<CreatureID, ui32>>(params["creature"].String(), forHire, [](const std::pair<CreatureID, ui32> & each)
+	{
+		const CCreature * creature = each.first.toCreature();
+		return std::vector<std::string>{creature->getJsonKey(), unscoped(creature->getJsonKey()), creature->getNameSingularTranslated(), creature->getNamePluralTranslated()};
+	});
+	if(!found)
 	{
 		std::vector<std::string> offered;
-		for(const auto & [amount, creatures] : dwelling->creatures)
-			for(const CreatureID & each : creatures)
-				offered.push_back(each.toCreature()->getJsonKey() + " (" + each.toCreature()->getNamePluralTranslated() + ", " + std::to_string(amount) + ")");
-		throw notAllowed(key + " is not for hire there; for hire: " + (offered.empty() ? std::string("nothing") : boost::algorithm::join(offered, ", ")));
+		for(const auto & [each, amount] : forHire)
+			offered.push_back(each.toCreature()->getNamePluralTranslated() + " (" + each.toCreature()->getNameSingularTranslated() + ", " + each.toCreature()->getJsonKey() + "): " + std::to_string(amount));
+		throw notAllowed(params["creature"].String() + " is not for hire there; for hire: " + (offered.empty() ? std::string("nothing") : boost::algorithm::join(offered, ", ")));
 	}
+	const std::optional<CreatureID> creatureID = found->first;
+	const ui32 available = found->second;
+	const std::string key = creatureID->toCreature()->getNamePluralTranslated();
 	if(count > available)
 		throw notAllowed("only " + std::to_string(available) + " " + key + " are for hire there");
 	const ResourceSet price = creatureID->toCreature()->getFullRecruitCost() * count;
@@ -1421,6 +1629,542 @@ JsonNode BridgeAI::trade(const JsonNode & params)
 		result["gave"][params["give"].String()].Integer() = amount;
 		result["got"][params["take"].String()].Integer() = static_cast<si64>(amount / lot) * lotGets;
 	}
+	return result;
+}
+
+JsonNode BridgeAI::buyArtifact(const JsonNode & params)
+{
+	const CGHeroInstance * hero = ownHero(params["hero"]);
+	if(!params["artifact"].isString())
+		throw badRequest("buy_artifact needs params.artifact, an artifact key such as core:spellBook, or its name");
+	const CArtifact * artifact = artifactNamed(params["artifact"].String());
+	if(!artifact)
+		throw badRequest("no artifact " + params["artifact"].String() + "; give a key such as core:spellBook or core:ballista, or an artifact's name");
+	if(!params["market"].isNull())
+		return buyAtMarket(hero, artifact, params["market"]);
+	return buyInTown(hero, artifact);
+}
+
+JsonNode BridgeAI::buyInTown(const CGHeroInstance * hero, const CArtifact * artifact)
+{
+	// Sends BuyArtifact: the mage guild's spellbook or the blacksmith's war machine, as the town window offers them.
+	const std::string name = heroName(*hero);
+	const std::string artifactName = artifact->getNameTranslated();
+	const bool spellbook = artifact->getId() == ArtifactID::SPELLBOOK;
+	const CGTownInstance * town = hero->getVisitedTown();
+	if(!town)
+		throw notAllowed(name + " is not in a town: " + (spellbook ? "a spellbook is sold in a town with a mage guild" : "war machines are sold at a town's blacksmith")
+			+ ", to a hero visiting it or in its garrison");
+	const std::string townName = objectName(*town);
+	if(town->getOwner() != playerID)
+		throw notAllowed(townName + " is not " + playerID.toString() + "'s town");
+	const int gold = act->getResourceAmount(GameResID::GOLD);
+	int price = 0;
+	if(spellbook)
+	{
+		if(!town->hasBuilt(BuildingID::MAGES_GUILD_1))
+			throw notAllowed(townName + " has no mage guild");
+		if(hero->hasSpellbook())
+			throw notAllowed(name + " already has a spellbook");
+		price = GameConstants::SPELLBOOK_GOLD_COST;
+		if(gold < price)
+			throw notAllowed("a spellbook costs " + thousands(price) + " gold; " + playerID.toString() + " has " + thousands(gold));
+		if(hero->isCampaignYog())
+			throw notAllowed(name + " has given up magic and cannot carry a spellbook");
+	}
+	else
+	{
+		if(artifact->getWarMachine() == CreatureID::NONE)
+			throw notAllowed(artifactName + " is not sold at a town's blacksmith, which sells war machines; buy_artifact with market buys other artifacts at a Black Market or an Artifact Merchant");
+		if(!town->isWarMachineAvailable(artifact->getId()))
+			throw notAllowed(townName + "'s blacksmith does not sell a " + artifactName);
+		if(!hero->canRecruitWarMachine(artifact->getId()))
+			throw notAllowed(name + " already has a " + artifactName);
+		price = static_cast<int>(artifact->getPrice());
+		if(gold < price)
+			throw notAllowed("a " + artifactName + " costs " + thousands(price) + " gold; " + playerID.toString() + " has " + thousands(gold));
+	}
+
+	const ObjectInstanceID heroID = hero->id;
+	const std::set<SpellID> known = hero->getSpellsInSpellbook();
+	JsonNode result = perform([&]()
+	{
+		act->buyArtifact(hero, artifact->getId());
+	});
+	hero = act->getHero(heroID);
+	const bool bought = hero && (spellbook ? hero->hasSpellbook() : hero->hasArt(artifact->getId(), true));
+	if(!bought)
+	{
+		result["done"].Bool() = false;
+		if(!result.Struct().count("reason"))
+			result["reason"].String() = "refused";
+		return result;
+	}
+	JsonNode & entry = result["bought"];
+	entry["artifact"].String() = artifact->getJsonKey();
+	entry["name"].String() = artifactName;
+	entry["cost"]["gold"].Integer() = price;
+	// The server teaches the guild's spells the hero's Wisdom allows (giveSpells) with the book.
+	JsonVector & learned = result["learned"].Vector();
+	for(const SpellID & spell : hero->getSpellsInSpellbook())
+		if(!known.count(spell))
+			learned.push_back(spellJson(spell));
+	result["hero"] = heroDetails(*act, *hero);
+	return result;
+}
+
+JsonNode BridgeAI::buyAtMarket(const CGHeroInstance * hero, const CArtifact * artifact, const JsonNode & marketParam)
+{
+	// Sends TradeOnMarketplace in RESOURCE_ARTIFACT mode, gold for one artifact, as the market window does.
+	const std::string name = heroName(*hero);
+	const std::string artifactName = artifact->getNameTranslated();
+	const ObjectInstanceID marketID = objectID(marketParam, "market");
+	const CGObjectInstance * object = act->tryGetObj(marketID);
+	if(!object)
+		throw RequestError{"bad_object", "no object " + std::to_string(marketID.getNum()) + " the player sees"};
+	const auto * market = dynamic_cast<const IMarket *>(object);
+	const auto * town = dynamic_cast<const CGTownInstance *>(object);
+	const std::string place = objectName(*object);
+	if(!market || !market->allowsTrade(EMarketMode::RESOURCE_ARTIFACT))
+		throw notAllowed(place + " does not sell artifacts" + (town ? std::string(" (it needs an Artifact Merchant)") : std::string()));
+	if(town)
+	{
+		if(town->getOwner() != playerID)
+			throw notAllowed(place + " is not " + playerID.toString() + "'s town");
+		if(hero->getVisitedTown() != town)
+			throw notAllowed(name + " must be in " + place + " (visiting or in the garrison) to buy there");
+	}
+	else if(!object->visitableAt(hero->visitablePos()))
+		throw notAllowed(name + " must stand at the " + place + " (visit it with move_hero)");
+
+	const JsonNode goods = artifactGoods(*market);
+	const JsonVector & list = goods.Vector();
+	const bool forSale = std::any_of(list.begin(), list.end(), [artifact](const JsonNode & each)
+	{
+		return each["artifact"].String() == artifact->getJsonKey();
+	});
+	if(!forSale)
+	{
+		std::vector<std::string> offered;
+		for(const JsonNode & each : list)
+			offered.push_back(each["name"].String() + " " + thousands(each["cost"]["gold"].Integer()) + " gold");
+		throw notAllowed(artifactName + " is not for sale there; for sale: " + (offered.empty() ? std::string("nothing") : boost::algorithm::join(offered, ", ")));
+	}
+	const int price = artifactPrice(*market, artifact->getId()).value_or(0);
+	const int gold = act->getResourceAmount(GameResID::GOLD);
+	if(gold < price)
+		throw notAllowed(artifactName + " costs " + thousands(price) + " gold here; " + playerID.toString() + " has " + thousands(gold));
+	if(!artifact->canBePutAt(hero))
+		throw notAllowed(name + " has no room for " + artifactName);
+
+	const ObjectInstanceID heroID = hero->id;
+	const std::set<ArtifactInstanceID> before = artifactIds(*hero);
+	JsonNode result = perform([&]()
+	{
+		act->trade(marketID, EMarketMode::RESOURCE_ARTIFACT, TradeItemSell(GameResID(GameResID::GOLD)), TradeItemBuy(artifact->getId()), 1, hero);
+	});
+	hero = act->getHero(heroID);
+	// The server puts it in the first free slot it fits, else the backpack: the new instance tells where.
+	std::optional<ArtifactPosition> to;
+	if(hero)
+	{
+		for(const ArtifactInstanceID & id : artifactIds(*hero))
+		{
+			const CArtifactInstance * instance = hero->getArtByInstanceId(id);
+			if(!before.count(id) && instance && instance->getTypeId() == artifact->getId())
+				to = artifactSlot(*hero, id);
+		}
+	}
+	if(!to)
+	{
+		result["done"].Bool() = false;
+		if(!result.Struct().count("reason"))
+			result["reason"].String() = "refused";
+		return result;
+	}
+	JsonNode & entry = result["bought"];
+	entry["artifact"].String() = artifact->getJsonKey();
+	entry["name"].String() = artifactName;
+	entry["cost"]["gold"].Integer() = price;
+	entry["to"].String() = slotName(*to);
+	result["hero"] = heroDetails(*act, *hero);
+	return result;
+}
+
+JsonNode BridgeAI::moveArtifact(const JsonNode & params)
+{
+	// Sends ExchangeArtifacts with both places resolved, never FIRST_AVAILABLE: the server's moveArtifact checks
+	// less than the artifact window, and can answer true having done nothing.
+	const CGHeroInstance * hero = ownHero(params["hero"]);
+	const CGHeroInstance * receiver = params["to_hero"].isNull() ? hero : ownHero(params["to_hero"]);
+	const bool handOver = receiver != hero;
+	const std::string name = heroName(*hero);
+	const std::string receiverName = heroName(*receiver);
+	if(handOver && !together(hero, receiver))
+		throw notAllowed(name + " and " + receiverName + " must meet (one steps onto the other, which opens an exchange question) or share a town (one visiting, one in the garrison)");
+	if(!params["artifact"].isString())
+		throw badRequest("move_artifact needs params.artifact: a worn slot such as feet, a backpack place such as backpack:0, or an artifact's key or name");
+	const std::string & wanted = params["artifact"].String();
+
+	// The source: a slot by name, else the hero's first worn copy, else the first in his backpack.
+	std::optional<ArtifactPosition> from = slotByName(wanted);
+	if(!from)
+	{
+		std::vector<ArtifactPosition> carried;
+		for(const auto & [slot, info] : hero->artifactsWorn)
+			if(info.getArt() && !info.locked)
+				carried.push_back(slot);
+		for(std::size_t index = 0; index < hero->artifactsInBackpack.size(); ++index)
+			carried.emplace_back(ArtifactPosition::BACKPACK_START + static_cast<int>(index));
+		from = byName<ArtifactPosition>(wanted, carried, [hero](const ArtifactPosition & slot)
+		{
+			const CArtifactInstance * instance = hero->getArt(slot);
+			if(!instance)
+				return std::vector<std::string>{};
+			const CArtifact * type = instance->getType();
+			return std::vector<std::string>{type->getJsonKey(), unscoped(type->getJsonKey()), type->getNameTranslated()};
+		});
+		if(!from)
+			throw notAllowed(name + " has no " + wanted + "; " + artifactsText(*hero));
+	}
+	const ArtSlotInfo * fromInfo = hero->getSlot(*from);
+	if(fromInfo && fromInfo->locked && fromInfo->getArt())
+		throw notAllowed(slotName(*from) + " is held by the combined " + fromInfo->getArt()->getType()->getNameTranslated() + "; move that instead");
+	const CArtifactInstance * moving = hero->getArt(*from);
+	if(!moving)
+		throw notAllowed(name + " has nothing in " + slotName(*from) + "; " + artifactsText(*hero));
+	if(vstd::contains(ArtifactUtils::unmovableSlots(), *from))
+		throw notAllowed("the spellbook and the catapult stay with their hero");
+
+	// The destination: a slot, the backpack, or the first free slot it fits, else the backpack.
+	const CArtifact * type = moving->getType();
+	const std::string artifactName = type->getNameTranslated();
+	const bool fromBackpack = ArtifactUtils::isSlotBackpack(*from);
+	const ArtifactPosition backpackEnd(ArtifactPosition::BACKPACK_START + static_cast<int>(receiver->artifactsInBackpack.size()));
+	const bool wearable = type->getPossibleSlots().count(ArtBearer::HERO) > 0;
+	ArtifactPosition to = ArtifactPosition::PRE_FIRST;
+	if(params["to"].isNull())
+	{
+		// A hero's own worn artifact has its slot already: without a destination it goes to his backpack.
+		if(wearable && (handOver || fromBackpack))
+			to = ArtifactUtils::getArtEquippedPosition(receiver, type->getId());
+		if(to == ArtifactPosition::PRE_FIRST)
+			to = backpackEnd;
+	}
+	else
+	{
+		if(!params["to"].isString())
+			throw badRequest("to is a worn slot such as feet, or backpack");
+		const std::string & target = params["to"].String();
+		if(target == "backpack")
+			to = backpackEnd;
+		else if(const auto slot = slotByName(target))
+			to = ArtifactUtils::isSlotBackpack(*slot) ? backpackEnd : *slot;
+		else
+			throw badRequest("no slot " + target + "; slots: head, shoulders, neck, right_hand, left_hand, torso, right_ring, left_ring, feet, misc1 to misc5, mach1 to mach3, or backpack");
+	}
+
+	const bool toBackpack = ArtifactUtils::isSlotBackpack(to);
+	const CArtifactInstance * occupant = nullptr;
+	if(toBackpack)
+	{
+		if(!handOver && fromBackpack)
+			throw notAllowed(artifactName + " is already in " + name + "'s backpack (" + slotName(*from) + ")");
+		if(type->isBig())
+			throw notAllowed("war machines cannot go in the backpack");
+		if(!ArtifactUtils::isBackpackFreeSlots(receiver))
+			throw notAllowed(receiverName + "'s backpack is full");
+	}
+	else
+	{
+		if(!handOver && to == *from)
+			throw notAllowed(artifactName + " is already on " + slotName(to));
+		const ArtSlotInfo * toInfo = receiver->getSlot(to);
+		if(toInfo && toInfo->locked && toInfo->getArt())
+			throw notAllowed(slotName(to) + " is held by the combined " + toInfo->getArt()->getType()->getNameTranslated() + "; move that first");
+		if(vstd::contains(ArtifactUtils::unmovableSlots(), to))
+			throw notAllowed("the spellbook and the catapult stay with their hero");
+		if(!type->canBePutAt(receiver, to, true))
+		{
+			std::vector<std::string> fits;
+			if(wearable)
+				for(const ArtifactPosition & slot : type->getPossibleSlots().at(ArtBearer::HERO))
+					fits.push_back(slotName(slot));
+			if(vstd::contains(fits, slotName(to)))
+				throw notAllowed(artifactName + " cannot go to " + slotName(to) + ": a combined artifact needs the slots of its parts free too");
+			throw notAllowed(artifactName + " fits only: " + (fits.empty() ? std::string("the backpack") : boost::algorithm::join(fits, ", ")));
+		}
+		occupant = receiver->getArt(to);
+		if(occupant && !occupant->getType()->canBePutAt(hero, *from, true))
+			throw notAllowed(occupant->getType()->getNameTranslated() + " cannot go to " + slotName(*from) + "'s place; move it to the backpack first");
+	}
+
+	const ObjectInstanceID heroID = hero->id;
+	const ObjectInstanceID receiverID = receiver->id;
+	const ArtifactInstanceID movingID = moving->getId();
+	const CArtifact * occupantType = occupant ? occupant->getType() : nullptr;
+	const std::optional<ArtifactInstanceID> occupantID = occupant ? std::optional<ArtifactInstanceID>(occupant->getId()) : std::nullopt;
+	JsonNode result = perform([&]()
+	{
+		act->swapArtifacts(ArtifactLocation(heroID, *from), ArtifactLocation(receiverID, to));
+	});
+	hero = act->getHero(heroID);
+	receiver = act->getHero(receiverID);
+	const std::optional<ArtifactPosition> now = receiver ? artifactSlot(*receiver, movingID) : std::nullopt;
+	const bool moved = now && (handOver || *now != *from);
+	if(!moved)
+	{
+		result["done"].Bool() = false;
+		if(!result.Struct().count("reason"))
+			result["reason"].String() = "refused";
+	}
+	else
+	{
+		JsonNode & entry = result["moved"];
+		entry["artifact"].String() = type->getJsonKey();
+		entry["name"].String() = artifactName;
+		entry["from"].String() = slotName(*from);
+		entry["to"].String() = slotName(*now);
+		if(handOver)
+			entry["to_hero"].Integer() = receiverID.getNum();
+		const std::optional<ArtifactPosition> back = hero && occupantID ? artifactSlot(*hero, *occupantID) : std::nullopt;
+		if(back)
+		{
+			JsonNode & swapped = entry["swapped"];
+			swapped["artifact"].String() = occupantType->getJsonKey();
+			swapped["name"].String() = occupantType->getNameTranslated();
+			swapped["to"].String() = slotName(*back);
+			if(handOver)
+				swapped["hero"].Integer() = heroID.getNum();
+		}
+	}
+	JsonVector & heroes = result["heroes"].Vector();
+	if(hero)
+		heroes.push_back(heroDetails(*act, *hero));
+	if(handOver && receiver)
+		heroes.push_back(heroDetails(*act, *receiver));
+	return result;
+}
+
+int3 BridgeAI::spellTarget(const CGHeroInstance * hero, const CSpell * spell, const JsonNode & params) const
+{
+	const IAdventureSpellMechanics & mechanics = spell->getAdventureMechanics();
+	const std::string name = heroName(*hero);
+	const std::string spellName = spell->getNameTranslated();
+
+	// Dimension Door and Scuttle Boat: a tile the spell book's cursor could click.
+	if(const auto * ranged = mechanics.getEffectAs<AdventureSpellRangedEffect>(hero))
+	{
+		if(params["at"].isNull())
+			throw badRequest(spellName + " needs a target tile: at");
+		const int3 at = parsePosition(params["at"], "at");
+		const int3 from = hero->getSightCenter();
+		if(!act->isInTheMap(at))
+			throw badRequest("at is outside the map");
+		// The game's own range check ignores the level, and its tile checks read real tiles under the fog.
+		if(at.z != from.z)
+			throw notAllowed(spellName + " works on " + name + "'s own map level only");
+		if(!act->isVisible(at))
+			throw notAllowed(where(at) + " is unexplored: " + spellName + " goes to explored tiles only");
+		if(!ranged->isTargetInRange(act.get(), hero, at))
+			throw notAllowed(spellName + " reaches " + std::to_string(ranged->getRangeX()) + " tiles east or west and " + std::to_string(ranged->getRangeY())
+				+ " north or south of " + name + " at " + where(from) + "; " + where(at) + " is outside");
+		spells::detail::ProblemImpl problem;
+		if(!mechanics.canBeCastAt(problem, act.get(), hero, at))
+		{
+			if(mechanics.getEffectAs<DimensionDoorEffect>(hero))
+				throw notAllowed(problemText(problem, name + " cannot land on " + where(at) + ": blocked, or across water"));
+			throw notAllowed(problemText(problem, "there is no boat at " + where(at)));
+		}
+		return at;
+	}
+
+	const auto * portal = mechanics.getEffectAs<TownPortalEffect>(hero);
+	if(!portal)
+	{
+		if(!params["at"].isNull() || !params["town"].isNull())
+			throw badRequest(spellName + " takes no target: leave out at and town");
+		return int3(-1, -1, -1);
+	}
+
+	// Town Portal: the town is sent as its position, so that no town dialog opens.
+	if(!params["at"].isNull())
+		throw badRequest(spellName + " takes town, a town id, not at");
+	if(hero->movementPointsRemaining() < portal->getMovementPointsRequired())
+		throw notAllowed(spellName + " needs " + std::to_string(portal->getMovementPointsRequired()) + " movement points; " + name + " has "
+			+ std::to_string(hero->movementPointsRemaining()));
+	if(hero->inBoat())
+		throw notAllowed(spellName + " is cast on land");
+	// The towns of the player's team, as TownRelatedAdventureSpellEffect::getPlayerTeamTowns lists them.
+	std::vector<const CGTownInstance *> pool;
+	if(const TeamState * team = act->getPlayerTeam(playerID))
+		for(const PlayerColor & color : team->players)
+			if(const PlayerState * state = act->tryGetPlayerState(color))
+				for(const CGTownInstance * town : state->getTowns())
+					if(!portal->occupiedTownsSkipped() || !town->getVisitingHero())
+						pool.push_back(town);
+	const int mastery = hero->getSpellSchoolLevel(spell);
+	// "at basic level", or "with no skill in its school" rather than "at none level".
+	const std::string level = mastery > 0 ? "at " + masteryName(mastery) + " level" : "with no skill in its school";
+	if(portal->townSelectionAllowed())
+	{
+		std::vector<std::string> free;
+		for(const CGTownInstance * town : pool)
+			if(!town->getVisitingHero())
+				free.push_back(objectName(*town) + " (" + std::to_string(town->id.getNum()) + ")");
+		const std::string choices = "yours without a visiting hero: " + (free.empty() ? std::string("none") : boost::algorithm::join(free, ", "));
+		if(params["town"].isNull())
+			throw badRequest(spellName + " " + level + " picks the town: town=...; " + choices);
+		const ObjectInstanceID townID = objectID(params["town"], "town");
+		const auto chosen = std::find_if(pool.begin(), pool.end(), [&townID](const CGTownInstance * town) { return town->id == townID; });
+		if(chosen == pool.end())
+			throw notAllowed("town " + std::to_string(townID.getNum()) + " is not a town of the player's team; " + choices);
+		if((*chosen)->getVisitingHero())
+			throw notAllowed(objectName(**chosen) + " has a visiting hero; " + choices);
+		return (*chosen)->visitablePos();
+	}
+	const CGTownInstance * nearest = spells::adventure::TownRelatedAdventureSpellEffect::findNearestTown(hero->visitablePos(), pool);
+	if(!nearest)
+		throw notAllowed("the player's team has no town for " + spellName + " to reach");
+	const std::string nearestName = objectName(*nearest);
+	if(!params["town"].isNull() && objectID(params["town"], "town") != nearest->id)
+		throw notAllowed(spellName + " " + level + " goes to the nearest town only (" + nearestName + "); Advanced lets the hero pick");
+	if(nearest->getVisitingHero())
+		throw notAllowed(spellName + " " + level + " goes to the nearest town, " + nearestName + ", which has a visiting hero: it would fail");
+	return nearest->visitablePos();
+}
+
+JsonNode BridgeAI::castSpell(const JsonNode & params)
+{
+	// Sends CastAdvSpell after the checks the spell book window makes, and those the server makes without telling why.
+	const CGHeroInstance * hero = ownHero(params["hero"]);
+	const std::string name = heroName(*hero);
+	if(!params["spell"].isString())
+		throw badRequest("cast_spell needs params.spell, a spell key such as core:dimensionDoor, or its name");
+	const CSpell * spell = spellNamed(params["spell"].String());
+	if(!spell)
+		throw badRequest("no spell " + params["spell"].String() + "; give a key such as core:townPortal, or a spell's name");
+	const std::string spellName = spell->getNameTranslated();
+	if(!spell->isAdventure())
+		throw notAllowed(spellName + " is a battle spell: the battle AI casts it in battles");
+	if(!hero->canCastThisSpell(spell))
+	{
+		std::vector<std::string> castable;
+		for(const CSpell * each : LIBRARY->spellh->getObjects())
+			if(each && each->isAdventure() && !each->isCreatureAbility() && hero->canCastThisSpell(each))
+				castable.push_back(each->getNameTranslated());
+		throw notAllowed(name + " cannot cast " + spellName + ": it is in neither the hero's spellbook nor a scroll" + (hero->hasSpellbook() ? "" : " (the hero has no spellbook)")
+			+ "; map spells the hero can cast: " + (castable.empty() ? std::string("none") : boost::algorithm::join(castable, ", ")));
+	}
+	if(hero->isGarrisoned())
+		throw notAllowed(name + " is in " + (hero->getVisitedTown() ? objectName(*hero->getVisitedTown()) : std::string("a town")) + "'s garrison: heroes cast map spells outside it (swap_garrison first)");
+	const int cost = hero->getSpellCost(spell);
+	if(hero->mana < cost)
+		throw notAllowed(spellName + " costs " + std::to_string(cost) + " spell points; " + name + " has " + std::to_string(hero->mana));
+	const IAdventureSpellMechanics & mechanics = spell->getAdventureMechanics();
+	const int limit = mechanics.getCastsLimit(hero, act->getMapSize());
+	const int castsBefore = mechanics.getCastsAlreadyPerformed(hero);
+	if(limit > 0 && castsBefore >= limit)
+		throw notAllowed(name + " has cast " + spellName + " " + std::to_string(castsBefore) + " times today, the most at " + masteryName(hero->getSpellSchoolLevel(spell)) + " level in its school");
+	spells::detail::ProblemImpl problem;
+	if(!mechanics.canBeCast(problem, act.get(), hero))
+		throw notAllowed(problemText(problem, name + " cannot cast " + spellName + " now"));
+	if(spellActive(*hero, *spell))
+		throw notAllowed(spellName + " is already active on " + name + " today");
+	const int3 target = spellTarget(hero, spell, params);
+
+	const ObjectInstanceID heroID = hero->id;
+	const std::string nameTextID = hero->getNameTextID();
+	const bool moves = mechanics.getEffectAs<DimensionDoorEffect>(hero) || mechanics.getEffectAs<TownPortalEffect>(hero);
+	JsonNode result = perform([&]()
+	{
+		act->castSpell(hero, spell->getId(), target);
+	});
+	hero = act->getHero(heroID);
+	// The cast counter rises when the effect went through (with the mana): mana alone misleads, as a town
+	// visited through Town Portal refills it, and a battle after Dimension Door spends it.
+	const bool cast = hero ? mechanics.getCastsAlreadyPerformed(hero) > castsBefore : !result.Struct().count("reason");
+	result["done"].Bool() = cast;
+	if(cast)
+		result.Struct().erase("reason");
+	else if(!result.Struct().count("reason"))
+		result["reason"].String() = "cancelled";
+
+	JsonNode & entry = result["cast"];
+	entry["spell"].String() = spell->getJsonKey();
+	entry["name"].String() = spellName;
+	entry["cost"].Integer() = cost;
+	if(limit > 0 && hero)
+		entry["casts_left"].Integer() = std::max(0, limit - mechanics.getCastsAlreadyPerformed(hero));
+	// Summon Boat and Scuttle Boat can fail their roll, and Dimension Door its landing, with the mana spent.
+	if(cast)
+	{
+		const auto text = [](const std::string & textID, const std::optional<std::string> & name)
+		{
+			MetaString message = MetaString::createFromTextID(textID);
+			if(name)
+				message.replaceTextID(*name);
+			return boost::algorithm::trim_copy(translated(message));
+		};
+		const std::vector<std::string> failures = {text("core.genrltxt.336", nameTextID), text("core.genrltxt.337", nameTextID), text("core.genrltxt.70", std::nullopt)};
+		for(const JsonNode & window : result["shown"].Vector())
+			if(vstd::contains(failures, boost::algorithm::trim_copy(window["text"].String())))
+				entry["effect"].String() = "failed";
+	}
+	if(hero)
+		result["mana"].Integer() = hero->mana;
+
+	if(moves)
+	{
+		result["hero"].Integer() = heroID.getNum();
+		if(hero)
+		{
+			result["position"] = position(hero->visitablePos());
+			result["movement"].Integer() = hero->movementPointsRemaining();
+			result["threats"] = threats(*act, hero->visitablePos());
+		}
+		if(cast)
+		{
+			std::scoped_lock lock(mx);
+			if(!hero)
+				result["stopped"].String() = "hero_gone";
+			else if(!questions.empty())
+				result["stopped"].String() = "query";
+			else
+				result["stopped"].String() = hero->visitablePos() == target ? "arrived" : "blocked";
+		}
+	}
+	{
+		// View Air and View Earth: what the world view screen showed, once.
+		std::scoped_lock lock(mx);
+		if(viewed)
+			result["seen"].Vector() = std::move(*viewed);
+		viewed.reset();
+	}
+	return result;
+}
+
+JsonNode BridgeAI::cheat(const JsonNode & params)
+{
+	// Sends the text as chat (PlayerMessage), which the server reads as a cheat code. Probes only.
+	if(!cheatsAllowed())
+		throw notAllowed("cheats are off (vcmiclient --bridge-cheats)");
+	if(!params["text"].isString() || params["text"].String().empty())
+		throw badRequest("cheat needs params.text, a VCMI cheat code such as \"vcmiteleport 52 61 0\"");
+	const CGObjectInstance * object = nullptr;
+	if(!params["object"].isNull())
+	{
+		const ObjectInstanceID objectId = objectID(params["object"], "object");
+		object = act->tryGetObj(objectId);
+		if(!object)
+			throw RequestError{"bad_object", "no object " + std::to_string(objectId.getNum()) + " the player sees"};
+	}
+	JsonNode result = perform([&]()
+	{
+		act->sendMessage(params["text"].String(), object);
+	});
+	// The cheat's effects are applied before the server answers a request sent after it.
+	barrier();
 	return result;
 }
 }

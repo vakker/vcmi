@@ -28,10 +28,12 @@
 #include "../../lib/callback/CGameInterface.h"
 #include "../../lib/constants/NumericConstants.h"
 #include "../../lib/gameState/CGameState.h"
+#include "../../lib/gameState/InfoAboutArmy.h"
 #include "../../lib/json/JsonFormatException.h"
 #include "../../lib/mapObjects/CGHeroInstance.h"
 #include "../../lib/networkPacks/PacksForClient.h"
 #include "../../lib/networkPacks/PacksForClientBattle.h"
+#include "../../lib/spells/CSpellHandler.h"
 #include "../../lib/texts/ITranslator.h"
 
 #include <boost/asio.hpp>
@@ -41,7 +43,7 @@ namespace bridge
 {
 namespace
 {
-constexpr int PROTOCOL_VERSION = 3;
+constexpr int PROTOCOL_VERSION = 4;
 constexpr std::size_t MAX_REQUEST_BYTES = 1 << 20;
 constexpr std::size_t MAX_QUEUED_LINES = 4096;
 /// On stop, how often and how many times to check that queued lines went out.
@@ -69,10 +71,26 @@ struct Game
 const std::set<std::string> ACTIONS = {
 	"answer", "move_hero", "end_turn", "build", "recruit", "recruit_hero",
 	"move_stack", "upgrade", "swap_garrison", "dismiss_hero", "trade",
+	"buy_artifact", "move_artifact", "cast_spell", "cheat",
 };
 
 std::mutex gameMutex;
 Game game; // guarded by gameMutex
+
+/// What a player saw of an enemy hero in battle, in the battle window and its log.
+struct SeenInBattle
+{
+	int day = 0;
+	std::vector<si32> primary;
+	int manaMax = 0;
+	std::set<SpellID> spells; ///< Every spell he was seen casting, over all battles.
+};
+
+/// Guards seenInBattle. A leaf lock: snapshots take it under gameMutex and CGameState::mutex, so it is taken
+/// last and nothing is called while it is held.
+std::mutex seenMutex;
+/// By the colour that saw it, then by hero type: a beaten hero hired again keeps his skills.
+std::map<PlayerColor, std::map<HeroTypeID, SeenInBattle>> seenInBattle; // guarded by seenMutex
 
 /// VCMI's own writer still breaks large nodes over several lines, and one
 /// message must be one line, so the bridge writes JSON itself.
@@ -413,6 +431,8 @@ private:
 		result["vcmi"].String() = GameConstants::VCMI_VERSION;
 		if(color)
 			result["attached"].String() = color->toString();
+		if(cheatsAllowed())
+			result["cheats"].Bool() = true;
 
 		std::scoped_lock lock(gameMutex);
 		result["game"].Bool() = game.state != nullptr;
@@ -691,6 +711,39 @@ bool playsColor(const PlayerColor & color)
 	return false;
 }
 
+bool cheatsAllowed()
+{
+	return settings["session"]["bridge"]["cheats"].Bool();
+}
+
+std::optional<JsonNode> seenInBattleJson(const PlayerColor & viewer, const HeroTypeID & hero)
+{
+	SeenInBattle seen;
+	{
+		std::scoped_lock lock(seenMutex);
+		const auto byViewer = seenInBattle.find(viewer);
+		if(byViewer == seenInBattle.end())
+			return std::nullopt;
+		const auto found = byViewer->second.find(hero);
+		if(found == byViewer->second.end())
+			return std::nullopt;
+		seen = found->second;
+	}
+	JsonNode node;
+	node["day"].Integer() = seen.day;
+	node["primary"] = primarySkills(seen.primary);
+	node["mana_max"].Integer() = seen.manaMax;
+	JsonVector & spells = node["spells"].Vector();
+	for(const SpellID & id : seen.spells)
+	{
+		JsonNode entry;
+		entry["spell"].String() = id.toSpell()->getJsonKey();
+		entry["name"].String() = id.toSpell()->getNameTranslated();
+		spells.push_back(entry);
+	}
+	return node;
+}
+
 void send(JsonNode message, const PlayerColor & color)
 {
 	broadcast(std::move(message), color);
@@ -716,6 +769,11 @@ void gameStarted(CClient & client)
 	{
 		std::scoped_lock lock(gameMutex);
 		game = std::move(started);
+	}
+	// A loaded save starts with nothing remembered, like a new game.
+	{
+		std::scoped_lock lock(seenMutex);
+		seenInBattle.clear();
 	}
 	broadcast(event("game_started"), std::nullopt);
 }
@@ -778,6 +836,36 @@ bool watchesASide(const BattleInfo & battle, const std::set<PlayerColor> & watch
 const char * sideName(BattleSide side)
 {
 	return side == BattleSide::ATTACKER ? "attacker" : "defender";
+}
+
+BattleSide otherSide(BattleSide side)
+{
+	return side == BattleSide::ATTACKER ? BattleSide::DEFENDER : BattleSide::ATTACKER;
+}
+
+/// Spells each side's hero cast in each battle, from battleSpellCast until battleEnded (both on the network thread).
+std::map<std::pair<BattleID, BattleSide>, std::vector<SpellID>> spellsCast;
+
+/// A watched colour fighting a battle against an enemy hero.
+struct Fought
+{
+	PlayerColor viewer;
+	const CGHeroInstance * enemy;
+	BattleSide enemySide;
+};
+
+std::vector<Fought> enemyHeroesFought(CClient & client, const BattleInfo & battle, const std::set<PlayerColor> & watched)
+{
+	std::vector<Fought> fought;
+	for(const BattleSide side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+	{
+		const PlayerColor viewer = battle.getSide(side).color;
+		const BattleSide enemySide = otherSide(side);
+		const CGHeroInstance * enemy = battle.getSideHero(enemySide);
+		if(watched.count(viewer) && enemy && client.gameState().getPlayerRelations(viewer, battle.getSide(enemySide).color) == PlayerRelations::ENEMIES)
+			fought.push_back({viewer, enemy, enemySide});
+	}
+	return fought;
 }
 }
 
@@ -899,27 +987,71 @@ void battleStarted(CClient & client, const BattleStart & pack)
 	message["position"] = position(battle.tile);
 	for(const BattleSide side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
 	{
+		spellsCast.erase({pack.battleID, side});
 		JsonNode & entry = message[sideName(side)];
 		entry["color"].String() = colorName(battle.getSide(side).color);
 		if(const CGHeroInstance * hero = battle.getSideHero(side))
 		{
 			entry["hero"].Integer() = hero->id.getNum();
 			entry["name"].String() = heroName(*hero);
+			// What the battle window shows both sides (CBattleInfoEssentials::battleGetHeroInfo gives INBATTLE for either).
+			const InfoAboutHero seen(hero, InfoAboutHero::EInfoLevel::INBATTLE);
+			entry["primary"] = primarySkills(seen.details->primskills);
+			entry["mana"].Integer() = seen.details->mana;
+			entry["mana_max"].Integer() = seen.details->manaLimit;
+			entry["morale"].Integer() = seen.details->morale;
+			entry["luck"].Integer() = seen.details->luck;
 		}
 		if(const CArmedInstance * armedInstance = battle.getSideArmy(side))
 			entry["army"] = army(*armedInstance);
+	}
+
+	// Each watched side notes the enemy hero's stats, replacing older ones.
+	const int day = client.gameState().getCalendar().getCurrentDay();
+	std::vector<std::tuple<PlayerColor, HeroTypeID, InfoAboutHero>> notes;
+	for(const Fought & each : enemyHeroesFought(client, battle, *watched))
+		notes.emplace_back(each.viewer, each.enemy->getHeroTypeID(), InfoAboutHero(each.enemy, InfoAboutHero::EInfoLevel::INBATTLE));
+	{
+		std::scoped_lock lock(seenMutex);
+		for(const auto & [viewer, heroType, seen] : notes)
+		{
+			SeenInBattle & note = seenInBattle[viewer][heroType];
+			note.day = day;
+			note.primary = seen.details->primskills;
+			note.manaMax = seen.details->manaLimit;
+		}
 	}
 	sendToSides(message, battle, *watched);
 }
 
 void battleEnded(CClient & client, const BattleResult & pack)
 {
+	std::map<BattleSide, std::vector<SpellID>> cast;
+	for(const BattleSide side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+	{
+		const auto found = spellsCast.find({pack.battleID, side});
+		if(found == spellsCast.end())
+			continue;
+		cast[side] = found->second;
+		spellsCast.erase(found);
+	}
 	auto watched = liveWatched(client);
 	if(!watched)
 		return;
 	const BattleInfo * battle = client.gameState().getBattle(pack.battleID);
 	if(!battle || !watchesASide(*battle, *watched))
 		return;
+
+	// Each watched side adds the spells the enemy hero cast to what it remembers of him.
+	std::vector<std::tuple<PlayerColor, HeroTypeID, std::vector<SpellID>>> notes;
+	for(const Fought & each : enemyHeroesFought(client, *battle, *watched))
+		if(cast.count(each.enemySide))
+			notes.emplace_back(each.viewer, each.enemy->getHeroTypeID(), cast.at(each.enemySide));
+	{
+		std::scoped_lock lock(seenMutex);
+		for(const auto & [viewer, heroType, spells] : notes)
+			seenInBattle[viewer][heroType].spells.insert(spells.begin(), spells.end());
+	}
 
 	JsonNode message = event("battle_ended");
 	message["battle"].Integer() = pack.battleID.getNum();
@@ -942,6 +1074,18 @@ void battleEnded(CClient & client, const BattleResult & pack)
 		{
 			entry["hero"].Integer() = hero->id.getNum();
 			entry["name"].String() = heroName(*hero);
+			// The battle log shows both sides each spell a hero casts.
+			JsonVector & spells = entry["spells_cast"].Vector();
+			if(cast.count(side))
+			{
+				for(const SpellID & id : cast.at(side))
+				{
+					JsonNode spell;
+					spell["spell"].String() = id.toSpell()->getJsonKey();
+					spell["name"].String() = id.toSpell()->getNameTranslated();
+					spells.push_back(spell);
+				}
+			}
 			// A beaten hero leaves the map (both in a draw): with its army, or alone when it fled or surrendered.
 			if(side != pack.winner)
 			{
@@ -968,6 +1112,19 @@ void battleEnded(CClient & client, const BattleResult & pack)
 			entry["experience"].Integer() = pack.exp[side];
 	}
 	sendToSides(message, *battle, *watched);
+}
+
+void battleSpellCast(CClient & client, const BattleSpellCast & pack)
+{
+	if(!pack.castByHero || (pack.side != BattleSide::ATTACKER && pack.side != BattleSide::DEFENDER))
+		return;
+	auto watched = liveWatched(client);
+	const BattleInfo * battle = client.gameState().getBattle(pack.battleID);
+	if(!watched || !battle || !watchesASide(*battle, *watched))
+		return;
+	std::vector<SpellID> & cast = spellsCast[{pack.battleID, pack.side}];
+	if(!vstd::contains(cast, pack.spellID))
+		cast.push_back(pack.spellID);
 }
 
 void heroLevelUp(CClient & client, const HeroLevelUp & pack)
