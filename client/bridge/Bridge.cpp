@@ -1005,6 +1005,8 @@ void playerEndsGame(CClient & client, const PlayerEndsGame & pack)
 	JsonNode message = event("game_over");
 	message["color"].String() = pack.player.toString();
 	message["victory"].Bool() = pack.victoryLossCheckResult.victory();
+	// Neither a victory nor a loss when the game was stopped, as at the harness's day cap
+	message["loss"].Bool() = pack.victoryLossCheckResult.loss();
 	broadcast(std::move(message), std::nullopt);
 }
 }

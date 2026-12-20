@@ -17,6 +17,7 @@
 #include "../CGameHandler.h"
 #include "../CVCMIServer.h"
 #include "../TurnTimerHandler.h"
+#include "../omt/BenchReport.h"
 
 #include "../../lib/CPlayerState.h"
 #include "../../lib/mapping/CMap.h"
@@ -295,6 +296,7 @@ void TurnOrderProcessor::doStartPlayerTurn(PlayerColor which)
 
 	actingPlayers.insert(which);
 	awaitingPlayers.erase(which);
+	gameHandler->benchReport->turnStarted(*gameHandler, which);
 
 	PlayerStartsTurn pst;
 	pst.player = which;
@@ -356,6 +358,7 @@ void TurnOrderProcessor::doEndPlayerTurn(PlayerColor which)
 
 	actingPlayers.erase(which);
 	actedPlayers.insert(which);
+	gameHandler->benchReport->turnEnded(which);
 
 	PlayerEndsTurn pet;
 	pet.player = which;
@@ -376,6 +379,7 @@ void TurnOrderProcessor::removePlayer(PlayerColor which)
 	awaitingPlayers.erase(which);
 	actingPlayers.erase(which);
 	actedPlayers.erase(which);
+	gameHandler->benchReport->turnEnded(which);
 }
 
 void TurnOrderProcessor::resumeTurnOrder()

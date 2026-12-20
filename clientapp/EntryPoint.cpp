@@ -178,7 +178,10 @@ int main(int argc, char * argv[])
 		("bridge-ai", po::value<std::string>(), "give these colours (such as blue,tan) to the bridge AI, played over the bridge port; also OMT_BRIDGE_AI")
 		("bench-out", po::value<std::string>(), "onemoreturn harness: when the game ends, write statistics.csv and result.json to this folder; also OMT_BENCH_OUT")
 		("max-days", po::value<si64>(), "onemoreturn harness: end the game for every player after this day; also OMT_MAX_DAYS")
-		("seed", po::value<si64>(), "onemoreturn harness: the server seed of a new game, 0 for a random one; also OMT_SEED");
+		("seed", po::value<si64>(), "onemoreturn harness: the server seed of a new game, 0 for a random one; also OMT_SEED")
+		("random-map", po::value<std::string>(), "onemoreturn harness: like --testmap, on a map generated from this random map template (such as \"[HotA] Jebus Cross\") by the seed")
+		("random-map-size", po::value<std::string>(), "with --random-map: s, m, l or xl; the template's smallest by default")
+		("random-map-players", po::value<si64>(), "with --random-map: how many players, 2 by default");
 
 	if(argc > 1)
 	{
@@ -416,6 +419,14 @@ int main(int argc, char * argv[])
 				if(const auto seed = number("--seed", *text, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()))
 					session["omt"]["seed"].Integer() = *seed;
 			}
+			if(vm.count("random-map"))
+			{
+				// Started below, once the library has loaded the templates
+				JsonNode & randomMap = session["omt"]["randomMap"];
+				randomMap["template"].String() = vm["random-map"].as<std::string>();
+				randomMap["size"].String() = vm.count("random-map-size") ? vm["random-map-size"].as<std::string>() : "";
+				randomMap["players"].Integer() = vm.count("random-map-players") ? vm["random-map-players"].as<si64>() : 2;
+			}
 		}
 
 #ifndef VCMI_NO_THREADED_LOAD
@@ -471,6 +482,14 @@ int main(int argc, char * argv[])
 			if(!vm.count("testhuman"))
 				session["onlyai"].Bool() = true;
 			GAME->server().debugStartTest(session["testsave"].String(), true);
+		}
+		else if(const JsonNode & randomMap = settings["session"]["omt"]["randomMap"]; !randomMap["template"].String().empty())
+		{
+			if(!vm.count("testhuman"))
+				session["onlyai"].Bool() = true;
+			const auto error = GAME->server().debugStartRandomMap(randomMap["template"].String(), randomMap["size"].String(), static_cast<int>(randomMap["players"].Integer()));
+			if(error)
+				handleFatalError("--random-map: " + *error, false);
 		}
 		else if (!settings["session"]["headless"].Bool())
 		{

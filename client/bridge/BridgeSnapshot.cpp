@@ -889,7 +889,11 @@ JsonNode mapObject(const CCallback & cb, const CGObjectInstance & object)
 		try
 		{
 			if(foreign && cb.getTownInfo(town, info))
+			{
 				seenArmy(node, info.army);
+				// 0 none, 1 fort, 2 citadel, 3 castle; walls, moat and arrow towers fight for the defender
+				node["fort_level"].Integer() = info.fortLevel;
+			}
 		}
 		catch(const std::runtime_error &) // getTownInfo throws for a town not visible to the player
 		{

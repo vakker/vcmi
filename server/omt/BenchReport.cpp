@@ -94,6 +94,25 @@ void BenchReport::markDayCap()
 	dayCap = true;
 }
 
+void BenchReport::turnStarted(const CGameHandler & gh, PlayerColor player)
+{
+	if(written || options()["benchOut"].String().empty())
+		return;
+
+	openTurns[player] = {gh.gameState().getCalendar().getCurrentDay(), std::chrono::steady_clock::now()};
+}
+
+void BenchReport::turnEnded(PlayerColor player)
+{
+	const auto found = openTurns.find(player);
+	if(found == openTurns.end())
+		return;
+
+	const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - found->second.start;
+	turns.push_back({found->second.day, player, elapsed.count()});
+	openTurns.erase(found);
+}
+
 void BenchReport::write(const CGameHandler & gh)
 {
 	written = true;
@@ -111,6 +130,17 @@ void BenchReport::write(const CGameHandler & gh)
 	StatisticDataSet statistics = *gh.statistics;
 	gh.addStatistics(statistics);
 	if(!writeFile(dir / "statistics.csv", statistics.toCsv(";", LIBRARY->staticTexts())))
+		return;
+
+	// A turn the game's end cut off counts up to now.
+	while(!openTurns.empty())
+		turnEnded(openTurns.begin()->first);
+
+	std::ostringstream turnRows;
+	turnRows << "Day;Player;Seconds\r\n";
+	for(const auto & turn : turns)
+		turnRows << turn.day << ';' << turn.player.toString() << ';' << boost::str(boost::format("%.3f") % turn.seconds) << "\r\n";
+	if(!writeFile(dir / "turns.csv", turnRows.str()))
 		return;
 
 	const int today = gh.gameState().getCalendar().getCurrentDay();
@@ -137,13 +167,35 @@ void BenchReport::write(const CGameHandler & gh)
 			entry["day"].Integer() = today;
 		}
 		anyWon |= entry["result"].String() == "won";
+
+		si64 turnCount = 0;
+		double turnSeconds = 0;
+		double turnSecondsMax = 0;
+		for(const auto & turn : turns)
+		{
+			if(turn.player != player.first)
+				continue;
+			++turnCount;
+			turnSeconds += turn.seconds;
+			turnSecondsMax = std::max(turnSecondsMax, turn.seconds);
+		}
+		entry["turns"].Integer() = turnCount;
+		entry["turn_seconds"].Float() = turnSeconds;
+		entry["turn_seconds_max"].Float() = turnSecondsMax;
 		players.Vector().push_back(entry);
 	}
 
 	JsonNode root;
 	root["version"].Integer() = 1;
 	const std::string & testmap = settings["session"]["testmap"].String();
-	root["map"].String() = testmap.empty() ? gh.gameState().getStartInfo()->mapname : testmap;
+	const std::string & randomMap = options()["randomMap"]["template"].String();
+	if(!randomMap.empty())
+	{
+		root["map"].String() = "random: " + randomMap;
+		root["random_map"] = options()["randomMap"];
+	}
+	else
+		root["map"].String() = testmap.empty() ? gh.gameState().getStartInfo()->mapname : testmap;
 	root["seed"].Integer() = seed();
 	root["ended_by"].String() = dayCap ? "day_cap" : (anyWon ? "victory" : "no_players");
 	root["day"].Integer() = today;
