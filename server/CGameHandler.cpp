@@ -25,6 +25,7 @@
 #include "activities/MapActivities.h"
 #include "activities/SpellActivities.h"
 #include "activities/VisitActivities.h"
+#include "omt/BenchReport.h"
 
 #include "../lib/CConfigHandler.h"
 #include "../lib/CCreatureHandler.h"
@@ -497,6 +498,7 @@ CGameHandler::CGameHandler(IGameServer & server)
 	, turnTimerHandler(std::make_unique<TurnTimerHandler>(*this))
 	, newTurnProcessor(std::make_unique<NewTurnProcessor>(this))
 	, statistics(std::make_unique<StatisticDataSet>())
+	, benchReport(std::make_unique<omt::BenchReport>())
 	, spellEnv(std::make_unique<ServerSpellCastEnvironment>(this))
 	, playerMessages(std::make_unique<PlayerMessageProcessor>(this))
 	, questionCounter(1)
@@ -519,6 +521,8 @@ void CGameHandler::init(StartInfo *si, Load::ProgressAccumulator & progressTrack
 	CMapService mapService;
 	gs = std::make_shared<CGameState>();
 	int requestedSeed = settings["server"]["seed"].Integer();
+	if(omt::BenchReport::seed() != 0)
+		requestedSeed = static_cast<int>(omt::BenchReport::seed());
 	randomizer = std::make_unique<GameRandomizer>(*gs);
 	if (requestedSeed != 0)
 		randomizer->setSeed(requestedSeed);
@@ -622,6 +626,13 @@ void CGameHandler::onNewTurn()
 	else
 	{
 		addStatistics(*statistics); // write at end of turn
+
+		const int maxDays = omt::BenchReport::maxDays();
+		if(maxDays > 0 && calendar.getCurrentDay() >= maxDays)
+		{
+			endGameAtDayCap();
+			return;
+		}
 	}
 
 	const auto & currentDaySelector = [day = gameState().day+1](const Bonus * bonus)
@@ -4038,6 +4049,7 @@ void CGameHandler::checkVictoryLossConditionsForPlayer(PlayerColor player)
 		peg.statistic = *statistics;
 		addStatistics(peg.statistic); // add last turn befor win / loss
 		sendAndApply(peg);
+		benchReport->playerEnded(*this, peg);
 
 		turnOrder->removePlayer(player);
 
@@ -4058,6 +4070,7 @@ void CGameHandler::checkVictoryLossConditionsForPlayer(PlayerColor player)
 
 					sendAndApply(iwOthers);
 					sendAndApply(peg);
+					benchReport->playerEnded(*this, peg);
 				}
 			}
 
@@ -4113,6 +4126,30 @@ void CGameHandler::checkVictoryLossConditionsForPlayer(PlayerColor player)
 			if(!checkNoPlayersLeftInGame() && gameServer().getState() != EServerState::SHUTDOWN)
 				turnOrder->resumeTurnOrder();
 		}
+	}
+}
+
+void CGameHandler::endGameAtDayCap()
+{
+	logGlobal->info("Bench: day %d was the last day to play; ending the game", gameState().getCalendar().getCurrentDay());
+	benchReport->markDayCap();
+
+	std::vector<PlayerColor> inGame;
+	for(const auto & [color, state] : gameState().players)
+	{
+		if(state.status == EPlayerStatus::INGAME)
+			inGame.push_back(color);
+	}
+
+	// Neither victory nor loss: clients see the game end without a result
+	for(const auto & color : inGame)
+	{
+		PlayerEndsGame peg;
+		peg.player = color;
+		peg.statistic = *statistics;
+		sendAndApply(peg);
+		benchReport->playerEnded(*this, peg);
+		turnOrder->removePlayer(color);
 	}
 }
 

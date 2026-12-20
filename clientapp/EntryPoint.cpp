@@ -45,6 +45,8 @@
 #include <boost/program_options.hpp>
 #include <vstd/StringUtils.h>
 
+#include <charconv>
+
 #ifdef VCMI_SDL3
 // SDL_main.h is header-only in SDL3 and emits the platform entry point here.
 // When VCMI supplies its own wmain() below, SDL must not generate one.
@@ -173,7 +175,10 @@ int main(int argc, char * argv[])
 		("serverport", po::value<si64>(), "override port specified in config file")
 		("savefrequency", po::value<si64>(), "limit auto save creation to each N days")
 		("bridge-port", po::value<si64>(), "open the onemoreturn JSON bridge on 127.0.0.1 at this port (0 picks one); also OMT_BRIDGE_PORT")
-		("bridge-ai", po::value<std::string>(), "give these colours (such as blue,tan) to the bridge AI, played over the bridge port; also OMT_BRIDGE_AI");
+		("bridge-ai", po::value<std::string>(), "give these colours (such as blue,tan) to the bridge AI, played over the bridge port; also OMT_BRIDGE_AI")
+		("bench-out", po::value<std::string>(), "onemoreturn harness: when the game ends, write statistics.csv and result.json to this folder; also OMT_BENCH_OUT")
+		("max-days", po::value<si64>(), "onemoreturn harness: end the game for every player after this day; also OMT_MAX_DAYS")
+		("seed", po::value<si64>(), "onemoreturn harness: the server seed of a new game, 0 for a random one; also OMT_SEED");
 
 	if(argc > 1)
 	{
@@ -369,6 +374,47 @@ int main(int argc, char * argv[])
 					session["bridge"]["ai"][name].Bool() = true;
 				else
 					logGlobal->error("Bridge: no player colour %s in --bridge-ai", name);
+			}
+		}
+
+		// onemoreturn harness options, read by the server (server/omt/BenchReport)
+		{
+			const auto optionOrEnv = [&vm](const std::string & option, const char * env) -> std::optional<std::string>
+			{
+				if(vm.count(option))
+				{
+					if(option == "bench-out")
+						return vm[option].as<std::string>();
+					return std::to_string(vm[option].as<si64>());
+				}
+				if(const char * fromEnv = std::getenv(env); fromEnv && *fromEnv)
+					return std::string(fromEnv);
+				return std::nullopt;
+			};
+			const auto number = [](const std::string & what, const std::string & text, si64 low, si64 high) -> std::optional<si64>
+			{
+				si64 value = 0;
+				const auto * end = text.data() + text.size();
+				const auto parsed = std::from_chars(text.data(), end, value);
+				if(parsed.ec != std::errc() || parsed.ptr != end || value < low || value > high)
+				{
+					logGlobal->error("Bench: %s must be a whole number from %d to %d, not %s", what, low, high, text);
+					return std::nullopt;
+				}
+				return value;
+			};
+
+			if(const auto benchOut = optionOrEnv("bench-out", "OMT_BENCH_OUT"))
+				session["omt"]["benchOut"].String() = *benchOut;
+			if(const auto text = optionOrEnv("max-days", "OMT_MAX_DAYS"))
+			{
+				if(const auto days = number("--max-days", *text, 1, std::numeric_limits<int>::max()))
+					session["omt"]["maxDays"].Integer() = *days;
+			}
+			if(const auto text = optionOrEnv("seed", "OMT_SEED"))
+			{
+				if(const auto seed = number("--seed", *text, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()))
+					session["omt"]["seed"].Integer() = *seed;
 			}
 		}
 

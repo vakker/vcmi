@@ -23,6 +23,8 @@ set(vcmiservercommon_SRCS
 		lobby/LastScenarios.cpp
 		lobby/ScenarioListBuilder.cpp
 
+		omt/BenchReport.cpp
+
 		CGameHandler.cpp
 		CreatureValueEstimator.cpp
 		GlobalLobbyProcessor.cpp
@@ -58,6 +60,8 @@ set(vcmiservercommon_HEADERS
 		lobby/BattleOnlyMap.h
 		lobby/LastScenarios.h
 		lobby/ScenarioListBuilder.h
+
+		omt/BenchReport.h
 
 		CGameHandler.h
 		CreatureValueEstimator.h

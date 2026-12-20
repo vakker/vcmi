@@ -56,6 +56,11 @@ namespace scripting
 class MapEventDispatcher;
 }
 
+namespace omt
+{
+class BenchReport;
+}
+
 struct SerializedSave;
 
 class CGameHandler : public Environment, public IGameEventCallback
@@ -71,6 +76,7 @@ public:
 	std::unique_ptr<NewTurnProcessor> newTurnProcessor;
 	std::unique_ptr<GameRandomizer> randomizer;
 	std::unique_ptr<StatisticDataSet> statistics;
+	std::unique_ptr<omt::BenchReport> benchReport;
 	std::unique_ptr<SpellCastEnvironment> spellEnv;
 	std::shared_ptr<CGameState> gs;
 
@@ -327,6 +333,8 @@ public:
 	void checkVictoryLossConditionsForAll();
 	/// Returns true if no player is still in game, and shuts the server down unless a human won
 	bool checkNoPlayersLeftInGame();
+	/// onemoreturn harness: ends the game for every player still in it, after the last day to play (--max-days)
+	void endGameAtDayCap();
 
 	vstd::RNG & getRandomGenerator() override;
 
