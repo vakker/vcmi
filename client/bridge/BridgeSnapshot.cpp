@@ -1495,7 +1495,7 @@ JsonNode threats(const CCallback & cb, const int3 & tile)
 			entry["name"].String() = translated(hero->getNameTextID());
 			entry["owner"].String() = hero->getOwner().toString();
 			entry["position"] = position(hero->visitablePos());
-			for(const std::string key : {"class", "strength", "counts_hidden", "seen_in_battle", "details", "primary", "mana", "mana_max", "morale", "luck"})
+			for(const std::string key : {"class", "army", "strength", "counts_hidden", "seen_in_battle", "details", "primary", "mana", "mana_max", "morale", "luck"})
 				if(seen.Struct().count(key))
 					entry[key] = seen[key];
 		}
