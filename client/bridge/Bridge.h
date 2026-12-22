@@ -40,6 +40,9 @@ bool enabled();
 /// True when the command line gave this colour to the bridge player (vcmiclient --bridge-players) and the port is open.
 bool playsColor(const PlayerColor & color);
 
+/// True when the command line allows the cheat method (vcmiclient --bridge-cheats), for sandbox probes.
+bool cheatsAllowed();
+
 /// Send an event to the connections attached to color. Any thread.
 void send(JsonNode message, const PlayerColor & color);
 

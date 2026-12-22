@@ -153,5 +153,6 @@ private:
 	JsonNode buyArtifact(const JsonNode & params);
 	JsonNode moveArtifact(const JsonNode & params);
 	JsonNode castSpell(const JsonNode & params);
+	JsonNode cheat(const JsonNode & params);
 };
 }

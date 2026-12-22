@@ -172,7 +172,8 @@ int main(int argc, char * argv[])
 		("serverport", po::value<si64>(), "override port specified in config file")
 		("savefrequency", po::value<si64>(), "limit auto save creation to each N days")
 		("bridge-port", po::value<si64>(), "open the JSON bridge on 127.0.0.1 at this port (0 picks one)")
-		("bridge-players", po::value<std::string>(), "give these colours (such as blue,tan) to the bridge player, played over the bridge port");
+		("bridge-players", po::value<std::string>(), "give these colours (such as blue,tan) to the bridge player, played over the bridge port")
+		("bridge-cheats", "let the bridge's cheat method send cheat codes for the bridge player's colours (sandbox probes only)");
 
 	if(argc > 1)
 	{
@@ -356,6 +357,7 @@ int main(int argc, char * argv[])
 					logGlobal->error("Bridge: no player colour %s in --bridge-players", name);
 			}
 		}
+		session["bridge"]["cheats"].Bool() = vm.count("bridge-cheats") > 0;
 	
 #ifndef VCMI_NO_THREADED_LOAD
 		//we can properly play intro only in the main thread, so we have to move loading to the separate thread

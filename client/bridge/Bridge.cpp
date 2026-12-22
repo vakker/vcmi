@@ -67,7 +67,7 @@ struct Game
 const std::set<std::string> ACTIONS = {
 	"answer", "move_hero", "end_turn", "build", "recruit", "recruit_hero",
 	"move_stack", "upgrade", "swap_garrison", "dismiss_hero", "trade",
-	"buy_artifact", "move_artifact", "cast_spell",
+	"buy_artifact", "move_artifact", "cast_spell", "cheat",
 };
 
 std::mutex gameMutex;
@@ -422,6 +422,7 @@ private:
 		result["vcmi"].String() = GameConstants::VCMI_VERSION;
 		if(color)
 			result["attached"].String() = color->toString();
+		result["cheats"].Bool() = cheatsAllowed();
 
 		std::scoped_lock lock(gameMutex);
 		result["game"].Bool() = game.state != nullptr;
@@ -719,6 +720,11 @@ bool playsColor(const PlayerColor & color)
 		return true;
 	logGlobal->error("Bridge: %s was given to the bridge player, but the bridge port is not open; VCMI's AI plays it", color.toString());
 	return false;
+}
+
+bool cheatsAllowed()
+{
+	return settings["session"]["bridge"]["cheats"].Bool();
 }
 
 void send(JsonNode message, const PlayerColor & color)

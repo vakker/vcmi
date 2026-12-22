@@ -776,6 +776,8 @@ JsonNode BridgePlayer::run(const std::string & method, const JsonNode & params)
 {
 	if(method == "answer")
 		return answer(params);
+	if(method == "cheat")
+		return cheat(params);
 
 	requireTurn();
 	if(method == "move_hero")
@@ -1335,6 +1337,30 @@ JsonNode BridgePlayer::castSpell(const JsonNode & params)
 	if(viewed)
 		result["seen"].Vector() = std::move(*viewed);
 	viewed.reset();
+	return result;
+}
+
+JsonNode BridgePlayer::cheat(const JsonNode & params)
+{
+	// Sends the text as chat (PlayerMessage), which the server reads as a cheat code. Probes only.
+	if(!cheatsAllowed())
+		throw RequestError{"not_allowed", "cheats are off (vcmiclient --bridge-cheats)"};
+	if(!params["text"].isString() || params["text"].String().empty())
+		throw badRequest("cheat needs params.text, a VCMI cheat code such as \"vcmiteleport 52 61 0\"");
+	const CGObjectInstance * object = nullptr;
+	if(!params["object"].isNull())
+	{
+		const ObjectInstanceID objectId = objectID(params["object"], "object");
+		object = act->tryGetObj(objectId);
+		if(!object)
+			throw RequestError{"bad_object", "no object " + std::to_string(objectId.getNum()) + " the player sees"};
+	}
+	JsonNode result = perform([&]()
+	{
+		act->sendMessage(params["text"].String(), object);
+	});
+	// The cheat's effects are applied before the server answers a request sent after it.
+	barrier();
 	return result;
 }
 }
