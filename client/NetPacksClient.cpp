@@ -457,7 +457,8 @@ void ApplyClientNetPackVisitor::visitPlayerEndsGame(PlayerEndsGame & pack)
 
 	// In auto testing mode close client once game is over for all players.
 	// Checked before ending gameplay, which deletes the game state
-	bool allPlayersEndedGame = !settings["session"]["testmap"].isNull() && std::none_of(gs.players.begin(), gs.players.end(), [](const auto & player)
+	const bool testGame = !settings["session"]["testmap"].isNull() || !settings["session"]["randomMap"].isNull(); // --testmap or --random-map
+	bool allPlayersEndedGame = testGame && std::none_of(gs.players.begin(), gs.players.end(), [](const auto & player)
 	{
 		return player.second.status == EPlayerStatus::INGAME;
 	});

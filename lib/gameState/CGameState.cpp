@@ -18,6 +18,7 @@
 #include "SThievesGuildInfo.h"
 #include "QuestInfo.h"
 
+#include "../CConfigHandler.h"
 #include "../GameSettings.h"
 #include "../texts/CGeneralTextHandler.h"
 #include "../texts/TextOperations.h"
@@ -387,6 +388,9 @@ void CGameState::initNewGame(const IMapService * mapService, vstd::RNG & randomG
 
 		// Gen map
 		CMapGenerator mapGenerator(*scenarioOps->mapGenOptions, this, randomGenerator.nextInt());
+		// Zones filled in parallel give a different map each time, so a fixed server seed fills them one at a time
+		if(settings["server"]["seed"].Integer() != 0)
+			mapGenerator.setSingleThread(true);
 		progressTracking.include(mapGenerator);
 
 		map = mapGenerator.generate();

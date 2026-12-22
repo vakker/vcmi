@@ -114,6 +114,7 @@ class CServerHandler final : public IServerAPI, public LobbyInfo, public INetwor
 	std::unique_ptr<GameplayReplayer> gameplayReplayer;
 	/// Selected once connected, and started once the server has loaded it
 	std::optional<ScenarioSelection> scenarioToStart;
+	std::shared_ptr<CMapGenOptions> mapGenOptionsToStart; ///< with a RANDOM_MAP scenarioToStart
 	bool reloadModsForScenarioToStart = false;
 	std::vector<std::string> localPlayerNames;
 	/// Quick save of the running game can be loaded, as reported by the server
@@ -264,6 +265,9 @@ public:
 	std::string takeFileToSelectAfterReload();
 	bool validateGameStart(bool allowOnlyAI = false) const;
 	void debugStartTest(std::string filename, bool save = false);
+	/// A new game on a map generated from this random map template (its key or name), as in debugStartTest.
+	/// size is s, m, l or xl, empty for the template's smallest. Returns an error, or nothing once started.
+	std::optional<std::string> debugStartRandomMap(const std::string & templateName, const std::string & size, int players);
 
 	void startGameplay(std::shared_ptr<CGameState> gameState);
 	void quickLoadGame() const;

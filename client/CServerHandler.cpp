@@ -67,6 +67,9 @@
 #include "../lib/modding/ModSnapshot.h"
 #include "../lib/modding/ModManager.h"
 #include "../lib/rmg/CMapGenOptions.h"
+#include "../lib/mapping/CMapHeader.h"
+#include "../lib/rmg/CRmgTemplate.h"
+#include "../lib/rmg/CRmgTemplateStorage.h"
 #include "../lib/serializer/GameConnection.h"
 #include "../lib/UnlockGuard.h"
 
@@ -1082,6 +1085,66 @@ void CServerHandler::debugStartTest(std::string filename, bool save)
 		connectToServer(getLocalHostname(), getLocalPort());
 	else
 		startLocalServerAndConnect(false);
+}
+
+std::optional<std::string> CServerHandler::debugStartRandomMap(const std::string & templateName, const std::string & size, int players)
+{
+	// By full key (mod:name) or, failing that, by the one template with this name
+	const CRmgTemplate * mapTemplate = LIBRARY->tplh->getTemplate(templateName);
+	if(!mapTemplate)
+	{
+		for(const auto * candidate : LIBRARY->tplh->getTemplates())
+		{
+			if(candidate->getName() != templateName)
+				continue;
+			if(mapTemplate)
+				return "more than one random map template is named " + templateName;
+			mapTemplate = candidate;
+		}
+	}
+	if(!mapTemplate)
+		return "no random map template named " + templateName;
+
+	int3 mapSize = mapTemplate->getMapSizes().first;
+	if(!size.empty())
+	{
+		static const std::map<std::string, int> sizes = {
+			{"s", CMapHeader::MAP_SIZE_SMALL},
+			{"m", CMapHeader::MAP_SIZE_MIDDLE},
+			{"l", CMapHeader::MAP_SIZE_LARGE},
+			{"xl", CMapHeader::MAP_SIZE_XLARGE},
+		};
+		const auto found = sizes.find(size);
+		if(found == sizes.end())
+			return "map size must be s, m, l or xl, not " + size;
+		mapSize = int3(found->second, found->second, 1);
+		if(!mapTemplate->matchesSize(mapSize))
+			return templateName + " has no map of size " + size;
+	}
+	if(!mapTemplate->getPlayers().isInRange(players))
+		return templateName + " is not for " + std::to_string(players) + " players";
+
+	auto options = std::make_shared<CMapGenOptions>();
+	options->setWidth(mapSize.x);
+	options->setHeight(mapSize.y);
+	options->setLevels(mapSize.z);
+	options->setHumanOrCpuPlayerCount(static_cast<si8>(players));
+	options->setCompOnlyPlayerCount(0);
+	options->setMapTemplate(mapTemplate);
+	if(mapTemplate->getWaterContentAllowed().count(EWaterContent::NONE))
+		options->setWaterContent(EWaterContent::NONE);
+	options->setMonsterStrength(EMonsterStrength::GLOBAL_NORMAL);
+
+	logGlobal->info("Starting debug test on a %dx%d map from random map template %s, %d players", mapSize.x, mapSize.y, mapTemplate->getName(), players);
+	resetStateForLobby(EStartMode::NEW_GAME, ESelectionScreen::newGame, EServerMode::LOCAL, {});
+	mapGenOptionsToStart = options;
+	startScenarioAfterConnection(ScenarioSelection{ScenarioSelection::EType::RANDOM_MAP, ""}, false);
+
+	if(settings["session"]["donotstartserver"].Bool())
+		connectToServer(getLocalHostname(), getLocalPort());
+	else
+		startLocalServerAndConnect(false);
+	return std::nullopt;
 }
 
 class ServerHandlerCPackVisitor : public ::ICPackVisitor
