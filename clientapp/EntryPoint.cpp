@@ -14,6 +14,7 @@
 #include "../Global.h"
 #include <vstd/DateUtils.h>
 
+#include "../client/bridge/Bridge.h"
 #include "../client/ClientCommandManager.h"
 #include "../client/CMT.h"
 #include "../client/ClientLibraries.h"
@@ -169,7 +170,8 @@ int main(int argc, char * argv[])
 		("nointro,i", "skips intro movies")
 		("donotstartserver,d","do not attempt to start server and just connect to it instead server")
 		("serverport", po::value<si64>(), "override port specified in config file")
-		("savefrequency", po::value<si64>(), "limit auto save creation to each N days");
+		("savefrequency", po::value<si64>(), "limit auto save creation to each N days")
+		("bridge-port", po::value<si64>(), "open the JSON bridge on 127.0.0.1 at this port (0 picks one)");
 
 	if(argc > 1)
 	{
@@ -325,6 +327,15 @@ int main(int argc, char * argv[])
 
 		if (ENGINE)
 			ENGINE->setEngineUser(GAME.get());
+
+		if(vm.count("bridge-port"))
+		{
+			const si64 bridgePort = vm["bridge-port"].as<si64>();
+			if(bridgePort < 0 || bridgePort > 65535)
+				logGlobal->error("Bridge: port %d is out of range", bridgePort);
+			else
+				bridge::start(static_cast<uint16_t>(bridgePort));
+		}
 	
 #ifndef VCMI_NO_THREADED_LOAD
 		//we can properly play intro only in the main thread, so we have to move loading to the separate thread
@@ -417,6 +428,7 @@ int main(int argc, char * argv[])
 
 		const auto & cleanupEngine = [&logConfigurator]()
 		{
+			bridge::stop();
 			if(settings["session"]["headless"].Bool() && GAME->server().client)
 				GAME->server().endGameplay();
 

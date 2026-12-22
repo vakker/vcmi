@@ -21,6 +21,7 @@
 #include "GameInstance.h"
 #include "gui/WindowHandler.h"
 #include "mapView/mapHandler.h"
+#include "bridge/Bridge.h"
 
 #include "../lib/CConfigHandler.h"
 #include "../lib/GameLibrary.h"
@@ -154,6 +155,7 @@ void CClient::finishGameplay()
 void CClient::endGame()
 {
 	logNetwork->info("Ending current game!");
+	bridge::gameEnded();
 	removeGUI();
 
 	GAME->setMapInstance(nullptr);
@@ -259,6 +261,7 @@ void CClient::initPlayerInterfaces()
 	if(GAME->server().getAllClientPlayers(GAME->server().logicConnection->connectionID).count(PlayerColor::NEUTRAL))
 		installNewBattleInterface(AIFactory::createBattleAI(settings["ai"]["combatNeutralAI"].String()), PlayerColor::NEUTRAL);
 
+	bridge::gameStarted(*this);
 	logNetwork->trace("Initialized player interfaces %d ms", GAME->server().th->getDiff());
 }
 
