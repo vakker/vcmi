@@ -171,7 +171,8 @@ int main(int argc, char * argv[])
 		("donotstartserver,d","do not attempt to start server and just connect to it instead server")
 		("serverport", po::value<si64>(), "override port specified in config file")
 		("savefrequency", po::value<si64>(), "limit auto save creation to each N days")
-		("bridge-port", po::value<si64>(), "open the JSON bridge on 127.0.0.1 at this port (0 picks one)");
+		("bridge-port", po::value<si64>(), "open the JSON bridge on 127.0.0.1 at this port (0 picks one)")
+		("bridge-players", po::value<std::string>(), "give these colours (such as blue,tan) to the bridge player, played over the bridge port");
 
 	if(argc > 1)
 	{
@@ -335,6 +336,25 @@ int main(int argc, char * argv[])
 				logGlobal->error("Bridge: port %d is out of range", bridgePort);
 			else
 				bridge::start(static_cast<uint16_t>(bridgePort));
+		}
+		if(vm.count("bridge-players"))
+		{
+			std::vector<std::string> names;
+			boost::split(names, vm["bridge-players"].as<std::string>(), boost::is_any_of(", "), boost::token_compress_on);
+			JsonVector & players = session["bridge"]["players"].Vector();
+			for(const std::string & name : names)
+			{
+				if(name.empty())
+					continue;
+				const bool known = std::any_of(PlayerColor::ALL_PLAYERS().begin(), PlayerColor::ALL_PLAYERS().end(), [&name](const PlayerColor & color)
+				{
+					return color.toString() == name;
+				});
+				if(known)
+					players.emplace_back(name);
+				else
+					logGlobal->error("Bridge: no player colour %s in --bridge-players", name);
+			}
 		}
 	
 #ifndef VCMI_NO_THREADED_LOAD

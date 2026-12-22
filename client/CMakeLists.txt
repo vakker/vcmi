@@ -188,6 +188,7 @@ set(vcmiclientcommon_SRCS
 	filters/FSR/fsr_rcas.cpp
 
 	bridge/Bridge.cpp
+	bridge/BridgePlayer.cpp
 	bridge/BridgeView.cpp
 
 	ArtifactsUIController.cpp
@@ -423,6 +424,7 @@ set(vcmiclientcommon_HEADERS
 	filters/FSR/fsr_rcas.h
 
 	bridge/Bridge.h
+	bridge/BridgePlayer.h
 	bridge/BridgeView.h
 
 	ArtifactsUIController.h

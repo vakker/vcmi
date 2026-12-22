@@ -10,11 +10,13 @@
 #include "StdInc.h"
 #include "Bridge.h"
 
+#include "BridgePlayer.h"
 #include "BridgeView.h"
 
 #include "../Client.h"
 #include "../GameInstance.h"
 
+#include "../../lib/CConfigHandler.h"
 #include "../../lib/CCreatureHandler.h"
 #include "../../lib/CPlayerState.h"
 #include "../../lib/CSkillHandler.h"
@@ -54,9 +56,18 @@ struct Game
 	std::shared_ptr<CGameState> state;
 	/// Colours a person plays in this client.
 	std::set<PlayerColor> humans;
-	/// Colours a connection may attach to: the human ones, or every colour this client plays when no person plays here.
-	/// A person's connection never sees an opponent's view.
+	/// Colours a connection may attach to: the human ones (or every colour this client plays when no person plays
+	/// here), and the bridge player's. A person's connection never sees an opponent's view.
 	std::set<PlayerColor> watched;
+	/// The colours the bridge player plays.
+	std::map<PlayerColor, std::shared_ptr<BridgePlayer>> players;
+};
+
+/// The methods that act for a bridge colour. They run on its worker thread and reply when done.
+const std::set<std::string> ACTIONS = {
+	"answer", "move_hero", "end_turn", "build", "recruit", "recruit_hero",
+	"move_stack", "upgrade", "swap_garrison", "dismiss_hero", "trade",
+	"buy_artifact", "move_artifact", "cast_spell",
 };
 
 std::mutex gameMutex;
@@ -183,6 +194,11 @@ std::optional<PlayerColor> parseColor(const std::string & name)
 			return color;
 	return std::nullopt;
 }
+
+class Session;
+
+/// Send message to session on the port's thread, if both are still open. Any thread.
+void deliver(const std::weak_ptr<Session> & session, JsonNode message);
 
 /// One connection. Lives on the port's thread only.
 class Session : public std::enable_shared_from_this<Session>
@@ -319,6 +335,11 @@ private:
 		{
 			if(!params.isNull() && !params.isStruct())
 				throw RequestError{"bad_request", "params must be an object"};
+			if(ACTIONS.count(method))
+			{
+				act(id, method, params);
+				return std::nullopt;
+			}
 			JsonNode reply;
 			reply["id"] = id;
 			reply["result"] = dispatch(method, params);
@@ -350,7 +371,48 @@ private:
 			return withView([&params](const CCallback & cb) { return reach(cb, params); });
 		if(method == "route")
 			return withView([&params](const CCallback & cb) { return route(cb, params); });
+		if(method == "queries")
+		{
+			// player() takes gameMutex, which withView holds while it reads.
+			const std::shared_ptr<BridgePlayer> bridgePlayer = player();
+			return withView([&bridgePlayer](const CCallback & cb)
+			{
+				JsonNode result;
+				result["queries"] = bridgePlayer->openQuestions(cb);
+				return result;
+			});
+		}
 		throw RequestError{"unknown_method", "unknown method: " + method};
+	}
+
+	/// Queue an action with the attached colour's bridge player, which replies when it is over.
+	void act(const JsonNode & id, const std::string & method, const JsonNode & params)
+	{
+		player()->submit(method, params, [session = weak_from_this(), id](const JsonNode & result, const std::optional<RequestError> & error)
+		{
+			if(error)
+			{
+				deliver(session, errorReply(id, *error));
+				return;
+			}
+			JsonNode reply;
+			reply["id"] = id;
+			reply["result"] = result;
+			deliver(session, std::move(reply));
+		});
+	}
+
+	std::shared_ptr<BridgePlayer> player()
+	{
+		if(!color)
+			throw RequestError{"not_attached", "call attach first"};
+		std::scoped_lock lock(gameMutex);
+		if(!game.state)
+			throw RequestError{"no_game", "no game is in progress"};
+		auto found = game.players.find(*color);
+		if(found == game.players.end())
+			throw RequestError{"not_bridge", color->toString() + " is not played by the bridge player (vcmiclient --bridge-players " + color->toString() + ")"};
+		return found->second;
 	}
 
 	JsonNode hello()
@@ -377,6 +439,7 @@ private:
 			player["color"].String() = playerColor.toString();
 			player["team"].Integer() = state->team.getNum();
 			player["human"].Bool() = game.humans.count(playerColor) > 0;
+			player["bridge"].Bool() = game.players.count(playerColor) > 0;
 			player["watchable"].Bool() = game.watched.count(playerColor) > 0;
 			players.push_back(player);
 		}
@@ -581,6 +644,18 @@ void broadcast(JsonNode message, To to = To::ALL, PlayerColor color = PlayerColo
 	if(server)
 		server->broadcast(std::move(message), to, color);
 }
+
+void deliver(const std::weak_ptr<Session> & session, JsonNode message)
+{
+	std::scoped_lock lock(serverMutex);
+	if(!server)
+		return;
+	server->post([session, message = std::move(message)]()
+	{
+		if(auto open = session.lock())
+			open->send(message);
+	});
+}
 }
 
 uint16_t start(uint16_t port)
@@ -631,6 +706,21 @@ bool enabled()
 	return server != nullptr;
 }
 
+bool playsColor(const PlayerColor & color)
+{
+	const JsonVector & players = settings["session"]["bridge"]["players"].Vector();
+	const bool given = std::any_of(players.begin(), players.end(), [&color](const JsonNode & name)
+	{
+		return name.String() == color.toString();
+	});
+	if(!given)
+		return false;
+	if(enabled())
+		return true;
+	logGlobal->error("Bridge: %s was given to the bridge player, but the bridge port is not open; VCMI's AI plays it", color.toString());
+	return false;
+}
+
 void send(JsonNode message, const PlayerColor & color)
 {
 	broadcast(std::move(message), To::COLOR, color);
@@ -638,7 +728,7 @@ void send(JsonNode message, const PlayerColor & color)
 
 void gameStarted(CClient & client)
 {
-	Game started{&client, client.gameStatePtr(), {}, {}};
+	Game started{&client, client.gameStatePtr(), {}, {}, {}};
 	std::set<PlayerColor> local;
 	for(const auto & [color, playerInterface] : client.playerint)
 	{
@@ -647,8 +737,12 @@ void gameStarted(CClient & client)
 		local.insert(color);
 		if(playerInterface->human)
 			started.humans.insert(color);
+		if(auto bridgePlayer = std::dynamic_pointer_cast<BridgePlayer>(playerInterface))
+			started.players[color] = bridgePlayer;
 	}
 	started.watched = started.humans.empty() ? local : started.humans;
+	for(const auto & [color, bridgePlayer] : started.players)
+		started.watched.insert(color);
 	{
 		std::scoped_lock lock(gameMutex);
 		game = std::move(started);
@@ -746,6 +840,18 @@ void turnEnded(CClient & client, const PlayerColor & color)
 	JsonNode message = event("turn_ended");
 	message["color"].String() = color.toString();
 	broadcast(std::move(message), To::COLOR, color);
+}
+
+void serverMessage(const std::string & text)
+{
+	std::vector<std::shared_ptr<BridgePlayer>> players;
+	{
+		std::scoped_lock lock(gameMutex);
+		for(const auto & [color, bridgePlayer] : game.players)
+			players.push_back(bridgePlayer);
+	}
+	for(const auto & bridgePlayer : players)
+		bridgePlayer->serverMessage(text);
 }
 
 void heroMoved(CClient & client, const TryMoveHero & pack)
